@@ -21,3 +21,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 });
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "READ_FILE") {
+    fetch(`${BRIDGE_URL}/read`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(msg.payload), }) .then((r) => r.json()) .then(sendResponse) .catch((err) => sendResponse({ ok: false, error: String(err) })); return true; }  if (msg?.type === "EDIT_FILE") { fetch(`${BRIDGE_URL}/edit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(msg.payload),
+    })
+      .then((r) => r.json())
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+});

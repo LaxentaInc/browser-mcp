@@ -56,6 +56,62 @@ function formatToolResult(res) {
   return `${header}\n${body}\n[/local_tool_result]\n`;
 }
 
+function parseEditBlock(text) {
+  const cleaned = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\r$/, ""));
+
+  const headerIdx = cleaned.findIndex((l) => l.trim().startsWith("local_tool_call::edit"));
+  if (headerIdx === -1) return null;
+
+  const combinedHeader = cleaned.slice(headerIdx, headerIdx + 4).join(" ");
+  const pathMatch = combinedHeader.match(/path="([^"]+)"/);
+  const shaMatch = combinedHeader.match(/sha256=([a-f0-9]{16,})/i);
+  const linesMatch = combinedHeader.match(/lines=(\d+)\.\.(\d+)/);
+
+  if (!pathMatch || !shaMatch || !linesMatch) return null;
+
+  // Find where the header tokens end so replacement starts cleanly
+  let bodyStartIdx = headerIdx + 1;
+  while (
+    bodyStartIdx < cleaned.length &&
+    /^\s*(path=|sha256=|lines=)/i.test(cleaned[bodyStartIdx].trim())
+  ) {
+    bodyStartIdx++;
+  }
+
+  const replacement = cleaned
+    .slice(bodyStartIdx)
+    .filter((l) => {
+      const t = l.trim();
+      return t !== "```" && !t.startsWith("[/local_tool_call");
+    })
+    .join("\n");
+
+  return {
+    path: pathMatch[1],
+    expected_sha256: shaMatch[1],
+    start_line: Number(linesMatch[1]),
+    end_line: Number(linesMatch[2]),
+    replacement,
+  };
+}
+
+async function runEditCall(payload, badge) {
+  badge.textContent = "Editing...";
+  const res = await chrome.runtime.sendMessage({
+    type: "EDIT_FILE",
+    payload: { ...payload, origin: location.origin },
+  });
+
+  const formatted = res?.ok
+    ? `[local_tool_result kind="edit" path="${res.path}" total_lines=${res.total_lines} sha256=${res.new_sha256}]updated[/local_tool_result]\n`
+    : `[local_tool_result kind="edit" path="${payload.path}" error="${res?.error ?? "failed"}"]error[/local_tool_result]\n`;
+
+  insertIntoComposer(formatted);
+  badge.textContent = res?.ok ? "Edited" : "Edit Failed";
+}
+
 async function pasteIntoComposer(text) {
   try {
     await navigator.clipboard.writeText(text);
