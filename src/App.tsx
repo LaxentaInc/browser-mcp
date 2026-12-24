@@ -127,7 +127,6 @@ export function App() {
     setDirs(next);
   }
 
-  const dotClass = ipcError ? "hud-dot err" : queue.length > 0 ? "hud-dot warn" : "hud-dot";
 
   return (
     <>
@@ -135,7 +134,6 @@ export function App() {
       <main className="hud">
         <header className="hud-top">
           <div className="hud-brand">
-            <span className={dotClass} />
             <span>bridge :49300</span>
           </div>
           <div className="hud-actions">
