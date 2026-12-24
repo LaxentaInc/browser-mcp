@@ -54,6 +54,44 @@ async fn clear_session_dirs(
     Ok(Vec::new())
 }
 
+#[tauri::command]
+async fn get_bridge_mode(
+    controls: State<'_, BridgeControls>,
+) -> Result<connector::BridgeModePayload, String> {
+    let fast = controls.0.auto_approve_edits.load(Ordering::Relaxed);
+    let auto_send = controls.0.auto_send_in_fast_mode.load(Ordering::Relaxed) && fast;
+    Ok(connector::BridgeModePayload {
+        mode: if fast { "fast".into() } else { "safe".into() },
+        auto_read_dirs: controls.0.auto_read_in_approved_dirs.load(Ordering::Relaxed),
+        auto_approve_edits: fast,
+        auto_send,
+    })
+}
+
+#[tauri::command]
+async fn set_bridge_mode(
+    controls: State<'_, BridgeControls>,
+    mode: String,
+) -> Result<connector::BridgeModePayload, String> {
+    let is_fast = mode == "fast";
+    controls
+        .0
+        .auto_approve_edits
+        .store(is_fast, Ordering::Relaxed);
+    controls
+        .0
+        .auto_send_in_fast_mode
+        .store(is_fast, Ordering::Relaxed);
+
+    let payload = connector::BridgeModePayload {
+        mode: if is_fast { "fast".into() } else { "safe".into() },
+        auto_read_dirs: controls.0.auto_read_in_approved_dirs.load(Ordering::Relaxed),
+        auto_approve_edits: is_fast,
+        auto_send: is_fast,
+    };
+    let _ = controls.0.app.emit("bridge-mode-updated", payload.clone());
+    Ok(payload)
+}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
@@ -100,7 +138,9 @@ let auto_send_in_fast_mode = Arc::new(AtomicBool::new(false));
         .invoke_handler(tauri::generate_handler![
             resolve_read_approval,
             set_auto_read_dirs,
-            clear_session_dirs
+            clear_session_dirs,
+            get_bridge_mode,
+            set_bridge_mode
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
