@@ -1,222 +1,228 @@
-const seen = new WeakSet();
+(() => {
+  const PROCESSED_TEXT = new WeakMap();
 
-function parseViewBlock(raw) {
-  const firstLine = raw.split(/\r?\n/)[0]?.trim() || "";
-  if (!firstLine.startsWith("local_tool_call::view")) return null;
+  function parseViewCall(raw) {
+    const text = raw.trim();
+    if (!text.startsWith("local_tool_call::view")) return null;
 
-  const pathMatch = firstLine.match(/path="([^"]+)"/);
-  if (!pathMatch) return null;
+    const pathMatch = text.match(/path="([^"]+)"/);
+    if (!pathMatch) return null;
 
-  const linesMatch = firstLine.match(/lines=(\d+)\.\.(\d+)/);
-  const metaOnly = /\bmeta=true\b/.test(firstLine);
+    const meta = /\bmeta=(true|1)\b/i.test(text);
+    const linesMatch = text.match(/\blines=(\d+)\.\.(\d+)\b/);
 
-  return {
-    path: pathMatch[1],
-    start_line: linesMatch ? Number(linesMatch[1]) : null,
-    end_line: linesMatch ? Number(linesMatch[2]) : null,
-    meta_only: metaOnly,
-  };
-}
-
-function formatReadPayload(path, data) {
-  if (!data?.ok) {
-    return `[local_tool_result path="${path}" ok=false]\nerror: ${data?.error || "unknown error"}\n[/local_tool_result]`;
+    return {
+      kind: "view",
+      path: pathMatch[1],
+      meta_only: meta,
+      start_line: linesMatch ? Number(linesMatch[1]) : undefined,
+      end_line: linesMatch ? Number(linesMatch[2]) : undefined,
+    };
   }
 
-  const total = data.total_lines ?? "?";
-  const sha = data.sha256 ?? "";
-  const header = `[local_tool_result path="${path}" total_lines=${total} sha256=${sha}]`;
+  function parseEditCall(raw) {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/\r$/, ""));
 
-  if (data.meta_only) {
-    return `${header}\nmetadata only (request lines=A..B to slice)\n[/local_tool_result]`;
+    const headerIdx = lines.findIndex((l) => l.trim().startsWith("local_tool_call::edit"));
+    if (headerIdx === -1) return null;
+
+    const headerBlob = lines.slice(headerIdx, headerIdx + 5).join(" ");
+    const pathMatch = headerBlob.match(/\bpath="([^"]+)"/);
+    const shaMatch = headerBlob.match(/\bsha256=([a-f0-9]{16,})\b/i);
+    const linesMatch = headerBlob.match(/\blines=(\d+)\.\.(\d+)\b/);
+
+    if (!pathMatch || !shaMatch || !linesMatch) return null;
+
+    let bodyStart = headerIdx + 1;
+    while (
+      bodyStart < lines.length &&
+      /^\s*(path=|sha256=|lines=)/i.test(lines[bodyStart].trim())
+    ) {
+      bodyStart++;
+    }
+
+    const replacement = lines
+      .slice(bodyStart)
+      .filter((l) => {
+        const t = l.trim();
+        return t !== "```" && !t.startsWith("[/local_tool_call");
+      })
+      .join("\n");
+
+    return {
+      kind: "edit",
+      path: pathMatch[1],
+      expected_sha256: shaMatch[1],
+      start_line: Number(linesMatch[1]),
+      end_line: Number(linesMatch[2]),
+      replacement,
+    };
   }
 
-  const body = data.content ?? "";
-  return `${header}\n${body}\n[/local_tool_result]`;
-}
-
-function findComposer() {
-  const selectors = [
-    'div[contenteditable="true"][role="textbox"]',
-    'rich-textarea div[contenteditable="true"]',
-    'div.ProseMirror[contenteditable="true"]',
-    'textarea[data-testid="chat-input"]',
-    "textarea",
-  ];
-  for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (el && el.offsetParent !== null) return el;
-  }
-  return null;
-}
-
-function formatToolResult(res) {
-  const header = `[local_tool_result path="${res.path}" total_lines=${res.total_lines ?? "?"} sha256=${res.sha256 ?? ""}]`;
-  const body = res.content ?? "";
-  return `${header}\n${body}\n[/local_tool_result]\n`;
-}
-
-function parseEditBlock(text) {
-  const cleaned = text
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\r$/, ""));
-
-  const headerIdx = cleaned.findIndex((l) => l.trim().startsWith("local_tool_call::edit"));
-  if (headerIdx === -1) return null;
-
-  const combinedHeader = cleaned.slice(headerIdx, headerIdx + 4).join(" ");
-  const pathMatch = combinedHeader.match(/path="([^"]+)"/);
-  const shaMatch = combinedHeader.match(/sha256=([a-f0-9]{16,})/i);
-  const linesMatch = combinedHeader.match(/lines=(\d+)\.\.(\d+)/);
-
-  if (!pathMatch || !shaMatch || !linesMatch) return null;
-
-  // Find where the header tokens end so replacement starts cleanly
-  let bodyStartIdx = headerIdx + 1;
-  while (
-    bodyStartIdx < cleaned.length &&
-    /^\s*(path=|sha256=|lines=)/i.test(cleaned[bodyStartIdx].trim())
-  ) {
-    bodyStartIdx++;
+  function parseToolCall(raw) {
+    return parseEditCall(raw) || parseViewCall(raw);
   }
 
-  const replacement = cleaned
-    .slice(bodyStartIdx)
-    .filter((l) => {
-      const t = l.trim();
-      return t !== "```" && !t.startsWith("[/local_tool_call");
-    })
-    .join("\n");
-
-  return {
-    path: pathMatch[1],
-    expected_sha256: shaMatch[1],
-    start_line: Number(linesMatch[1]),
-    end_line: Number(linesMatch[2]),
-    replacement,
-  };
-}
-
-async function runEditCall(payload, badge) {
-  badge.textContent = "Editing...";
-  const res = await chrome.runtime.sendMessage({
-    type: "EDIT_FILE",
-    payload: { ...payload, origin: location.origin },
-  });
-
-  const formatted = res?.ok
-    ? `[local_tool_result kind="edit" path="${res.path}" total_lines=${res.total_lines} sha256=${res.new_sha256}]updated[/local_tool_result]\n`
-    : `[local_tool_result kind="edit" path="${payload.path}" error="${res?.error ?? "failed"}"]error[/local_tool_result]\n`;
-
-  insertIntoComposer(formatted);
-  badge.textContent = res?.ok ? "Edited" : "Edit Failed";
-}
-
-async function pasteIntoComposer(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // Clipboard can fail if focus isn't in document; still attempt direct insert.
+  function findComposer() {
+    const selectors = [
+      'rich-textarea [contenteditable="true"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'div.ql-editor[contenteditable="true"]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
   }
 
-  const composer = findComposer();
-  if (!composer) return false;
+  function insertIntoComposer(text) {
+    const el = findComposer();
+    if (!el) {
+      console.warn("[browser-mcp] composer not found");
+      return false;
+    }
 
-  composer.focus();
+    el.focus();
 
-  if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
-    const start = composer.selectionStart ?? composer.value.length;
-    const end = composer.selectionEnd ?? composer.value.length;
-    composer.value = composer.value.slice(0, start) + text + composer.value.slice(end);
-    composer.dispatchEvent(new Event("input", { bubbles: true }));
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      el.value = el.value.slice(0, start) + text + el.value.slice(end);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+
+    // Try execCommand first, then clipboard-paste fallback so newlines survive
+    const before = el.innerText;
+    document.execCommand("insertText", false, text);
+    if (el.innerText !== before && el.innerText.includes("[/local_tool_result]")) {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    }
+
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const pasteEvent = new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(pasteEvent);
+    } catch {
+      el.textContent = `${el.textContent ?? ""}\n${text}`;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
     return true;
   }
 
-  // Contenteditable / ProseMirror / Gemini rich-textarea path
-  const selection = window.getSelection();
-  if (selection && selection.rangeCount > 0) {
-    const range = selection.getRangeAt(0);
-    range.deleteContents();
-    const lines = text.split("\n");
-    const frag = document.createDocumentFragment();
-    lines.forEach((line, idx) => {
-      frag.appendChild(document.createTextNode(line));
-      if (idx < lines.length - 1) frag.appendChild(document.createElement("br"));
-    });
-    range.insertNode(frag);
-    range.collapse(false);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  } else {
-    composer.textContent = (composer.textContent || "") + text;
+  function formatResult(call, res) {
+    if (call.kind === "view") {
+      const header = `[local_tool_result path="${res.path ?? call.path}" total_lines=${res.total_lines ?? "?"} sha256=${res.sha256 ?? ""}]`;
+      const body =
+        res.ok === false
+          ? `ERROR: ${res.error ?? "read failed"}`
+          : res.meta_only
+            ? "metadata only (request lines=A..B to slice)"
+            : (res.content ?? "");
+      return `${header}\n${body}\n[/local_tool_result]\n`;
+    }
+
+    const header = `[local_tool_result kind="edit" path="${res.path ?? call.path}" total_lines=${res.total_lines ?? "?"} sha256=${res.new_sha256 ?? ""}]`;
+    const body =
+      res.ok === false
+        ? `ERROR: ${res.error ?? "edit failed"}`
+        : "updated";
+    return `${header}\n${body}\n[/local_tool_result]\n`;
   }
 
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-  return true;
-}
+  function attachBar(codeEl, call) {
+    const container = codeEl.closest("pre") || codeEl.parentElement;
+    if (!container) return;
 
-function attachRunButton(codeEl, parsed) {
-  const container = codeEl.closest("pre") || codeEl.parentElement;
-  if (!container || container.querySelector(".bmcp-bar")) return;
+    let bar = container.querySelector(":scope > .bmcp-bar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.className = "bmcp-bar";
+      container.prepend(bar);
+    }
 
-  const bar = document.createElement("div");
-  bar.className = "bmcp-bar";
+    const label =
+      call.kind === "edit"
+        ? `Run Edit: ${call.path} L${call.start_line}..${call.end_line}`
+        : call.meta_only
+          ? `Meta: ${call.path}`
+          : `Read: ${call.path}${call.start_line ? ` L${call.start_line}..${call.end_line}` : ""}`;
 
-  const btn = document.createElement("button");
-  btn.className = "bmcp-btn";
-  btn.textContent = parsed.meta_only
-    ? `Check lines: ${parsed.path}`
-    : `Read: ${parsed.path}${parsed.start_line ? ` L${parsed.start_line}-${parsed.end_line}` : ""}`;
+    bar.innerHTML = "";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `bmcp-btn bmcp-${call.kind}`;
+    btn.textContent = label;
 
-  const status = document.createElement("span");
-  status.className = "bmcp-status";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const prevText = btn.textContent;
+      btn.textContent = call.kind === "edit" ? "Waiting for HUD approval..." : "Reading...";
 
-  btn.addEventListener("click", () => {
-    btn.disabled = true;
-    status.textContent = "waiting for Tauri approval...";
+      const msgType = call.kind === "edit" ? "EDIT_FILE" : "READ_FILE";
+      const payload =
+        call.kind === "edit"
+          ? {
+              path: call.path,
+              origin: location.origin,
+              expected_sha256: call.expected_sha256,
+              start_line: call.start_line,
+              end_line: call.end_line,
+              replacement: call.replacement,
+            }
+          : {
+              path: call.path,
+              origin: location.origin,
+              meta_only: call.meta_only,
+              start_line: call.start_line,
+              end_line: call.end_line,
+            };
 
-    chrome.runtime.sendMessage(
-      {
-        type: "READ_FILE",
-        payload: {
-          path: parsed.path,
-          start_line: parsed.start_line,
-          end_line: parsed.end_line,
-          meta_only: parsed.meta_only,
-          origin: location.origin,
-        },
-      },
-      async (res) => {
-        btn.disabled = false;
-        if (!res?.data) {
-          status.textContent = `bridge err: ${res?.error || "no response"}`;
-          return;
-        }
-        const formatted = formatReadPayload(parsed.path, res.data);
-        const inserted = await pasteIntoComposer(formatted);
-        status.textContent = inserted
-          ? `pasted (${res.data.total_lines ?? "?"} total lines)`
-          : "copied to clipboard (focus chat box)";
-      }
-    );
-  });
+      const res = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: msgType, payload }, (response) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(response ?? { ok: false, error: "empty extension response" });
+          }
+        });
+      });
 
-  bar.appendChild(btn);
-  bar.appendChild(status);
-  container.prepend(bar);
-}
+      insertIntoComposer(formatResult(call, res));
+      btn.textContent = res?.ok ? `${prevText} ✓` : `${prevText} ✕`;
+      btn.disabled = false;
+    });
 
-function scan() {
-  document.querySelectorAll("pre code").forEach((block) => {
-    if (seen.has(block)) return;
-    const raw = (block.textContent || "").trim();
-    const parsed = parseViewBlock(raw);
-    if (!parsed) return;
-    seen.add(block);
-    attachRunButton(block, parsed);
-  });
-}
+    bar.appendChild(btn);
+  }
 
-const observer = new MutationObserver(scan);
-observer.observe(document.body, { childList: true, subtree: true });
-scan();
+  function scan() {
+    const blocks = document.querySelectorAll("pre code, code");
+    for (const codeEl of blocks) {
+      if (codeEl.closest(".bmcp-bar")) continue;
+      const raw = codeEl.textContent || "";
+      if (!raw.includes("local_tool_call::")) continue;
+
+      if (PROCESSED_TEXT.get(codeEl) === raw) continue;
+      const call = parseToolCall(raw);
+      if (!call) continue;
+
+      PROCESSED_TEXT.set(codeEl, raw);
+      attachBar(codeEl, call);
+    }
+  }
+
+  const observer = new MutationObserver(() => scan());
+  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  scan();
+})();
