@@ -32,6 +32,8 @@ pub struct BridgeState {
     pub pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub approved_dirs: Arc<Mutex<HashSet<String>>>,
     pub auto_read_in_approved_dirs: Arc<AtomicBool>,
+    pub auto_approve_edits: Arc<AtomicBool>,
+    pub auto_send_in_fast_mode: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +86,19 @@ pub struct PendingApprovalEvent {
     pub dir: String,
 }
 
+#[derive(Serialize, Clone)]
+pub struct BridgeModePayload {
+    pub mode: String, // "safe" | "fast"
+    pub auto_read_dirs: bool,
+    pub auto_approve_edits: bool,
+    pub auto_send: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SetModeRequest {
+    pub mode: String, // "safe" | "fast"
+}
+
 pub fn spawn_connector(state: BridgeState) {
     tauri::async_runtime::spawn(async move {
         let cors = CorsLayer::new()
@@ -98,6 +113,7 @@ pub fn spawn_connector(state: BridgeState) {
 
         let router = Router::new()
             .route("/health", get(health))
+            .route("/mode", get(get_mode).post(set_mode_http))
             .route("/read", post(read_file))
             .route("/edit", post(edit_file))
             .layer(cors)
@@ -117,6 +133,36 @@ pub fn spawn_connector(state: BridgeState) {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+fn current_mode_payload(state: &BridgeState) -> BridgeModePayload {
+    let fast = state.auto_approve_edits.load(Ordering::Relaxed);
+    let auto_send = state.auto_send_in_fast_mode.load(Ordering::Relaxed) && fast;
+    BridgeModePayload {
+        mode: if fast { "fast".into() } else { "safe".into() },
+        auto_read_dirs: state.auto_read_in_approved_dirs.load(Ordering::Relaxed),
+        auto_approve_edits: fast,
+        auto_send,
+    }
+}
+
+async fn get_mode(State(state): State<BridgeState>) -> Json<BridgeModePayload> {
+    Json(current_mode_payload(&state))
+}
+
+async fn set_mode_http(
+    State(state): State<BridgeState>,
+    Json(req): Json<SetModeRequest>,
+) -> Json<BridgeModePayload> {
+    let is_fast = req.mode == "fast";
+    state.auto_approve_edits.store(is_fast, Ordering::Relaxed);
+    state
+        .auto_send_in_fast_mode
+        .store(is_fast, Ordering::Relaxed);
+
+    let payload = current_mode_payload(&state);
+    let _ = state.app.emit("bridge-mode-updated", payload.clone());
+    Json(payload)
 }
 
 fn resolve_jailed_path(root: &PathBuf, rel: &str) -> Result<PathBuf, String> {
@@ -148,7 +194,11 @@ fn relative_dir_key(root: &PathBuf, canon_file: &PathBuf) -> String {
         .ok()
         .map(|p| {
             let s = p.to_string_lossy().replace('\\', "/");
-            if s.is_empty() { ".".into() } else { s }
+            if s.is_empty() {
+                ".".into()
+            } else {
+                s
+            }
         })
         .unwrap_or_else(|| ".".into())
 }
@@ -319,18 +369,21 @@ async fn edit_file(
     };
 
     let dir_key = relative_dir_key(&state.root, &canon);
-    let label = format!("EDIT {} ({}..{})", req.path, req.start_line, req.end_line);
-    if !request_approval(&state, label, req.origin, "edit", dir_key).await {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(EditResponse {
-                ok: false,
-                path: req.path,
-                new_sha256: None,
-                total_lines: None,
-                error: Some("denied in Tauri UI".into()),
-            }),
-        );
+    let auto_edit = state.auto_approve_edits.load(Ordering::Relaxed);
+    if !auto_edit {
+        let label = format!("EDIT {} ({}..{})", req.path, req.start_line, req.end_line);
+        if !request_approval(&state, label, req.origin, "edit", dir_key).await {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(EditResponse {
+                    ok: false,
+                    path: req.path,
+                    new_sha256: None,
+                    total_lines: None,
+                    error: Some("denied in Tauri UI".into()),
+                }),
+            );
+        }
     }
 
     let original = match std::fs::read_to_string(&canon) {

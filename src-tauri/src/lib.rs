@@ -60,7 +60,8 @@ pub fn run() {
         Arc::new(Mutex::new(HashMap::new()));
     let approved_dirs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let auto_read_in_approved_dirs = Arc::new(AtomicBool::new(true));
-
+let auto_approve_edits = Arc::new(AtomicBool::new(false));
+let auto_send_in_fast_mode = Arc::new(AtomicBool::new(false));
     let pending_for_cmd = pending.clone();
 
     tauri::Builder::default()
@@ -71,14 +72,15 @@ pub fn run() {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            let state = BridgeState {
-                app: app.handle().clone(),
-                root: root.clone(),
-                pending,
-                approved_dirs,
-                auto_read_in_approved_dirs,
-            };
-
+        let state = BridgeState {
+    app: app.handle().clone(),
+    root: root.clone(),
+    pending,
+    approved_dirs,
+    auto_read_in_approved_dirs,
+    auto_approve_edits,
+    auto_send_in_fast_mode,
+};
             app.manage(BridgeControls(state.clone()));
 
             let _ = app.emit(
