@@ -17,6 +17,56 @@ type LogEntry = {
   decision: "approved" | "denied";
 };
 
+const HUD_CSS = `
+  * { box-sizing: border-box; }
+  html, body, #root {
+    margin: 0;
+    padding: 0;
+    background: #09090b;
+    color: #f4f4f5;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+  }
+  .hud { min-height: 100vh; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .hud-top {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-bottom: 8px; border-bottom: 1px solid #27272a;
+  }
+  .hud-brand { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .hud-dot { width: 8px; height: 8px; border-radius: 999px; background: #34d399; }
+  .hud-dot.warn { background: #fbbf24; }
+  .hud-dot.err { background: #f43f5e; }
+  .hud-actions { display: flex; gap: 6px; }
+  .btn {
+    background: #18181b; color: #e4e4e7; border: 1px solid #3f3f46;
+    border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .btn:hover { background: #27272a; }
+  .btn.on { border-color: rgba(52,211,153,.5); background: rgba(16,185,129,.14); color: #6ee7b7; }
+  .btn.approve { background: #059669; border-color: #10b981; color: #fff; }
+  .btn.approve:hover { background: #10b981; }
+  .sec { display: flex; flex-direction: column; gap: 6px; }
+  .sec-hd { display: flex; justify-content: space-between; font-size: 11px; color: #a1a1aa; }
+  .empty {
+    background: #111114; border: 1px solid #27272a; border-radius: 6px;
+    padding: 8px 10px; color: #71717a;
+  }
+  .card {
+    background: #141418; border: 1px solid #3f3f46; border-radius: 8px;
+    padding: 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .card.edit { border-color: rgba(245,158,11,.55); background: rgba(120,53,15,.18); }
+  .card-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .pill { background: #27272a; color: #e4e4e7; padding: 2px 6px; border-radius: 4px; font-size: 10px; text-transform: uppercase; }
+  .sub { font-size: 11px; color: #a1a1aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dirs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .dir-chip { background: #18181b; border: 1px solid #27272a; border-radius: 5px; padding: 2px 7px; font-size: 11px; color: #d4d4d8; }
+  .logs { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; border-top: 1px solid #27272a; padding-top: 8px; }
+  .log-row { display: flex; justify-content: space-between; gap: 10px; font-size: 11px; }
+  .ok { color: #34d399; }
+  .no { color: #fb7185; }
+`;
+
 function hasTauriInternals(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -77,131 +127,88 @@ export function App() {
     setDirs(next);
   }
 
+  const dotClass = ipcError ? "hud-dot err" : queue.length > 0 ? "hud-dot warn" : "hud-dot";
+
   return (
-    <main className="min-h-screen bg-zinc-950 text-zinc-100 p-3 text-xs font-mono space-y-3 select-none">
-      <header className="flex items-center justify-between border-b border-zinc-800 pb-2">
-        <div className="flex items-center gap-2">
-          <span
-            className={`h-2 w-2 rounded-full ${
-              ipcError ? "bg-rose-500" : queue.length > 0 ? "bg-amber-400" : "bg-emerald-400"
-            }`}
-          />
-          <span className="font-semibold tracking-tight">bridge :49300</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            onClick={toggleAutoRead}
-            className={`px-2 py-0.5 rounded border ${
-              autoReadDirs
-                ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
-                : "border-zinc-700 text-zinc-400"
-            }`}
-          >
-            auto-dir: {autoReadDirs ? "on" : "off"}
-          </button>
-          <button
-            onClick={clearDirs}
-            className="px-2 py-0.5 rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-900"
-          >
-            reset dirs
-          </button>
-        </div>
-      </header>
-
-      {ipcError && (
-        <div className="rounded border border-rose-500/50 bg-rose-950/40 px-2.5 py-2 text-rose-200">
-          {ipcError}
-        </div>
-      )}
-
-      <section className="space-y-1.5">
-        <div className="flex items-center justify-between text-[11px] text-zinc-400">
-          <span>approvals ({queue.length})</span>
-          <span>edits always gated</span>
-        </div>
-
-        {queue.length === 0 ? (
-          <div className="rounded border border-zinc-900 bg-zinc-900/50 px-2.5 py-2 text-zinc-500">
-            No pending requests.
+    <>
+      <style>{HUD_CSS}</style>
+      <main className="hud">
+        <header className="hud-top">
+          <div className="hud-brand">
+            <span className={dotClass} />
+            <span>bridge :49300</span>
           </div>
-        ) : (
-          queue.map((req) => (
-            <div
-              key={req.id}
-              className={`rounded border p-2.5 space-y-2 ${
-                req.kind === "edit"
-                  ? "border-amber-500/50 bg-amber-950/20"
-                  : "border-zinc-700 bg-zinc-900/80"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-semibold text-zinc-100">{req.path}</span>
-                <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
-                  {req.kind}
-                </span>
-              </div>
-              <div className="text-[11px] text-zinc-400 truncate">
-                dir: {req.dir} · {req.origin}
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => decide(req, true)}
-                  className="rounded bg-emerald-600 px-2.5 py-1 text-white hover:bg-emerald-500"
-                >
-                  Approve
-                </button>
-                <button
-                  onClick={() => decide(req, false)}
-                  className="rounded border border-zinc-700 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
-                >
-                  Deny
-                </button>
-              </div>
-            </div>
-          ))
-        )}
-      </section>
+          <div className="hud-actions">
+            <button type="button" onClick={toggleAutoRead} className={`btn ${autoReadDirs ? "on" : ""}`}>
+              auto-dir: {autoReadDirs ? "on" : "off"}
+            </button>
+            <button type="button" onClick={clearDirs} className="btn">
+              reset dirs
+            </button>
+          </div>
+        </header>
 
-      <section className="space-y-1 border-t border-zinc-800 pt-2">
-        <div className="text-[11px] text-zinc-400">session dirs ({dirs.length})</div>
-        <div className="flex flex-wrap gap-1">
-          {dirs.length === 0 ? (
-            <span className="text-[11px] text-zinc-600">none yet</span>
+        {ipcError && <div className="empty">{ipcError}</div>}
+
+        <section className="sec">
+          <div className="sec-hd">
+            <span>approvals ({queue.length})</span>
+            <span>edits always gated</span>
+          </div>
+
+          {queue.length === 0 ? (
+            <div className="empty">No pending requests.</div>
           ) : (
-            dirs.map((d) => (
-              <span
-                key={d}
-                className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300"
-              >
-                {d}
-              </span>
+            queue.map((req) => (
+              <div key={req.id} className={`card ${req.kind === "edit" ? "edit" : ""}`}>
+                <div className="card-row">
+                  <strong className="sub">{req.path}</strong>
+                  <span className="pill">{req.kind}</span>
+                </div>
+                <div className="sub">dir: {req.dir} · {req.origin}</div>
+                <div className="hud-actions">
+                  <button type="button" onClick={() => decide(req, true)} className="btn approve">
+                    Approve
+                  </button>
+                  <button type="button" onClick={() => decide(req, false)} className="btn">
+                    Deny
+                  </button>
+                </div>
+              </div>
             ))
           )}
-        </div>
-      </section>
+        </section>
 
-      {logs.length > 0 && (
-        <section className="space-y-1 border-t border-zinc-800 pt-2">
-          <div className="text-[11px] text-zinc-400">log</div>
-          <div className="max-h-36 overflow-y-auto space-y-1">
+        <section className="sec">
+          <div className="sec-hd">
+            <span>session dirs ({dirs.length})</span>
+          </div>
+          <div className="dirs">
+            {dirs.length === 0 ? (
+              <span className="sub">none yet</span>
+            ) : (
+              dirs.map((d) => (
+                <span key={d} className="dir-chip">{d}</span>
+              ))
+            )}
+          </div>
+        </section>
+
+        {logs.length > 0 && (
+          <section className="logs">
+            <div className="sec-hd"><span>log</span></div>
             {logs.map((entry) => (
-              <div key={entry.id} className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="truncate text-zinc-300">
-                  [{entry.kind}] {entry.path}
-                </span>
-                <span
-                  className={
-                    entry.decision === "approved" ? "text-emerald-400" : "text-rose-400"
-                  }
-                >
+              <div key={entry.id} className="log-row">
+                <span className="sub">[{entry.kind}] {entry.path}</span>
+                <span className={entry.decision === "approved" ? "ok" : "no"}>
                   {entry.decision}
                 </span>
               </div>
             ))}
-          </div>
-        </section>
-      )}
-    </main>
+          </section>
+        )}
+      </main>
+    </>
   );
 }
 
