@@ -1,0 +1,31 @@
+.bmcp-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  background: #141820;
+  border: 1px solid #2c3545;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.bmcp-btn {
+  background: #2563eb;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.bmcp-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.bmcp-status {
+  color: #cbd5e1;
+}

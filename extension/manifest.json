@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "browser-mcp reader",
+  "version": "0.1.0",
+  "description": "Bridge whitelisted AI chat tabs to local Tauri read-only file bridge",
+  "permissions": ["clipboardWrite"],
+  "host_permissions": [
+    "http://127.0.0.1:49300/*",
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "https://chat.mistral.ai/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://claude.ai/*",
+        "https://chat.mistral.ai/*"
+      ],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
