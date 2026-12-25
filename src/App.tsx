@@ -261,27 +261,42 @@ export function App() {
   const isFast = modeState.mode === "fast";
 
   return (
-    <div className="flex h-screen flex-col bg-[#09090b] font-mono text-[12px] text-zinc-200 selection:bg-amber-400/20 selection:text-amber-200">
+    <div className="relative flex h-screen flex-col overflow-hidden bg-[#0c0a0f] font-mono text-[12px] text-stone-200 selection:bg-violet-400/25 selection:text-violet-100">
+      {/* Subtle atmospheric backdrop inspired by ColorWall */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 opacity-45"
+        style={{
+          backgroundImage:
+            "radial-gradient(circle at 12% 0%, rgba(139, 92, 246, 0.22), transparent 45%), radial-gradient(circle at 88% 12%, rgba(245, 158, 11, 0.14), transparent 42%), linear-gradient(to bottom, rgba(12, 10, 15, 0.72), rgba(9, 9, 11, 0.98))",
+        }}
+      />
+
       {/* Top Control Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-[#0d0d10] px-4 py-2.5">
-        <div className="flex items-center gap-4">
-          <span className="text-[13px] font-semibold tracking-wider text-zinc-100 uppercase">
-            browser-mcp
+      <header className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-violet-500/20 bg-[#120f18]/90 px-4 py-2.5 backdrop-blur-md">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span className="h-2 w-2 rounded-full bg-violet-400 shadow-[0_0_10px_rgba(167,139,250,0.9)]" />
+            <span className="font-sans text-[14px] font-bold tracking-tight text-stone-50">
+              browser-mcp
+            </span>
+          </div>
+          <span className="border border-stone-800 bg-stone-950/80 px-1.5 py-0.5 text-[10px] tracking-wider text-stone-400 tabular-nums">
+            127.0.0.1:49300
           </span>
-          <span className="text-[11px] text-zinc-500 tabular-nums">127.0.0.1:49300</span>
-          <div className="flex items-center border border-zinc-800 bg-[#09090b]">
+          <div className="flex items-center rounded-sm border border-stone-800 bg-[#09080c]/90">
             <input
               type="text"
               value={rootInput}
               onChange={(e) => setRootInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && applyRoot()}
               placeholder="Workspace root..."
-              className="w-64 bg-transparent px-2 py-1 text-[11px] text-zinc-300 outline-none focus:text-zinc-100"
+              className="w-60 bg-transparent px-2.5 py-1 text-[11px] text-stone-200 outline-none placeholder:text-stone-600 focus:text-white"
             />
             <button
               type="button"
               onClick={applyRoot}
-              className="border-l border-zinc-800 px-2 py-1 text-[10px] tracking-wider text-zinc-400 uppercase hover:bg-zinc-900 hover:text-zinc-100"
+              className="border-l border-stone-800 px-2.5 py-1 text-[10px] tracking-[0.14em] text-stone-400 uppercase transition-colors hover:bg-violet-500/15 hover:text-violet-200"
             >
               set root
             </button>
@@ -292,10 +307,10 @@ export function App() {
           <button
             type="button"
             onClick={() => updateBridge({ mode: isFast ? "safe" : "fast" })}
-            className={`border px-2.5 py-1 text-[10px] tracking-widest uppercase transition-colors ${
+            className={`rounded-sm border px-2.5 py-1 text-[10px] tracking-[0.14em] uppercase transition-colors ${
               isFast
-                ? "border-emerald-500/60 bg-emerald-950/40 text-emerald-300"
-                : "border-zinc-700 bg-zinc-900 text-zinc-300"
+                ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                : "border-stone-700 bg-stone-900 text-stone-300"
             }`}
           >
             edits: {isFast ? "auto" : "gate"}
@@ -304,10 +319,10 @@ export function App() {
           <button
             type="button"
             onClick={() => updateBridge({ auto_send: !modeState.auto_send })}
-            className={`border px-2.5 py-1 text-[10px] tracking-widest uppercase transition-colors ${
+            className={`rounded-sm border px-2.5 py-1 text-[10px] tracking-[0.14em] uppercase transition-colors ${
               modeState.auto_send
-                ? "border-emerald-500/60 bg-emerald-950/40 text-emerald-300"
-                : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:text-zinc-300"
+                ? "border-violet-400/50 bg-violet-500/15 text-violet-200"
+                : "border-stone-800 bg-stone-950 text-stone-500 hover:text-stone-300"
             }`}
           >
             auto-send: {modeState.auto_send ? "on" : "off"}
@@ -316,17 +331,16 @@ export function App() {
           <button
             type="button"
             onClick={() => updateBridge({ auto_accept_cmds: !modeState.auto_accept_cmds })}
-            className={`border px-2.5 py-1 text-[10px] tracking-widest uppercase transition-colors ${
+            className={`rounded-sm border px-2.5 py-1 text-[10px] tracking-[0.14em] uppercase transition-colors ${
               modeState.auto_accept_cmds
-                ? "border-amber-500/70 bg-amber-950/40 text-amber-300"
-                : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
+                : "border-stone-800 bg-stone-950 text-stone-400 hover:border-stone-700 hover:text-stone-200"
             }`}
           >
             cmds: {modeState.auto_accept_cmds ? "auto-accept" : "ask"}
           </button>
         </div>
       </header>
-
       {ipcError && (
         <div className="border-b border-rose-500/40 bg-rose-950/30 px-4 py-2 text-[11px] text-rose-300">
           {ipcError}

@@ -1,5 +1,5 @@
 (() => {
-  // tracks code blocks already executed, scheduled, or present on initial page load
+  // tracks code blocks already executed, scheduled, or present in chat history
   const EXECUTED_TEXT = new WeakMap();
   const SCHEDULED_TEXT = new WeakMap();
   const DEBOUNCE_TIMERS = new WeakMap();
@@ -7,7 +7,58 @@
   let uploadedInBurst = 0;
   let autoSendTimer = null;
   let scanTimer = null;
-  let initialScanDone = false;
+  let lastRouteKey = `${location.origin}${location.pathname}`;
+  let routeLoadedAt = Date.now();
+
+  function hashStr(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function seenStorageKey() {
+    return `bmcp_seen_${location.origin}${location.pathname}`;
+  }
+
+  function loadSeenHashes() {
+    try {
+      const raw = sessionStorage.getItem(seenStorageKey());
+      return new Set(raw ? JSON.parse(raw) : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function markHashSeen(raw) {
+    try {
+      const set = loadSeenHashes();
+      set.add(hashStr(raw.trim()));
+      const trimmed = Array.from(set).slice(-300);
+      sessionStorage.setItem(seenStorageKey(), JSON.stringify(trimmed));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function isHashSeen(raw) {
+    return loadSeenHashes().has(hashStr(raw.trim()));
+  }
+
+  function isAiGeneratingNow() {
+    const stopSelectors = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Cancel" i]',
+      'button[data-testid="stop-button"]',
+    ];
+    for (const sel of stopSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) return true;
+    }
+    return false;
+  }
 
   function parseViewCall(raw) {
     const text = raw.trim();
@@ -585,6 +636,7 @@
       if (!latestCall) return;
 
       EXECUTED_TEXT.set(codeEl, latestRaw);
+      markHashSeen(latestRaw);
       runCall(codeEl, latestCall);
     }, delay);
 
@@ -592,6 +644,15 @@
   }
 
   function scan() {
+    const currentRoute = `${location.origin}${location.pathname}`;
+    if (currentRoute !== lastRouteKey) {
+      lastRouteKey = currentRoute;
+      routeLoadedAt = Date.now();
+    }
+
+    const withinHydrationWindow = Date.now() - routeLoadedAt < 4500;
+    const generating = isAiGeneratingNow();
+
     const blocks = document.querySelectorAll("pre code");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
@@ -602,15 +663,15 @@
       const call = parseToolCall(raw);
       if (!call) continue;
 
-      if (!initialScanDone) {
+      if (isHashSeen(raw) || (withinHydrationWindow && !generating)) {
         EXECUTED_TEXT.set(codeEl, raw);
-        setStatus(codeEl, `historical ${call.kind} (skipped on load)`, "idle");
+        markHashSeen(raw);
+        setStatus(codeEl, `historical ${call.kind} (skipped)`, "idle");
         continue;
       }
 
       scheduleExecution(codeEl, raw, call);
     }
-    initialScanDone = true;
   }
 
   function scheduleScan() {
