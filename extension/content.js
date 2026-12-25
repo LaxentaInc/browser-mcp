@@ -185,6 +185,8 @@
     for (const sel of selectors) {
       const btns = document.querySelectorAll(sel);
       for (const btn of btns) {
+        const label = (btn.getAttribute("aria-label") || "").toLowerCase();
+        if (label.includes("stop") || label.includes("cancel")) continue;
         const ariaDisabled = btn.getAttribute("aria-disabled") === "true";
         if (!btn.disabled && !ariaDisabled && btn.offsetParent !== null) {
           return btn;
@@ -192,6 +194,58 @@
       }
     }
     return null;
+  }
+
+  function hasPendingUploadSpinner() {
+    const composer = findComposer();
+    const scope = composer?.closest("form") || composer?.parentElement?.parentElement || document;
+    return Boolean(
+      scope.querySelector('[role="progressbar"], mat-progress-spinner, [aria-busy="true"]')
+    );
+  }
+
+  function composerHasContentOrAttachments() {
+    const composer = findComposer();
+    if (!composer) return false;
+    const text =
+      composer.tagName === "TEXTAREA" || composer.tagName === "INPUT"
+        ? composer.value.trim()
+        : (composer.innerText || "").trim();
+    if (text.length > 0) return true;
+    const scope = composer.closest("form") || composer.parentElement?.parentElement;
+    if (!scope) return false;
+    return Boolean(scope.querySelector('[data-test-id*="file" i], [class*="file" i], [class*="attachment" i]'));
+  }
+
+  // waits until dom mutations settle or condition becomes true instead of relying on a blind fixed delay
+  function waitForCondition(predicate, timeoutMs = 10000) {
+    return new Promise((resolve) => {
+      if (predicate()) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        obs.disconnect();
+        clearTimeout(timer);
+        clearInterval(poller);
+        resolve(ok);
+      };
+      const check = () => {
+        if (predicate()) done(true);
+      };
+      const obs = new MutationObserver(check);
+      obs.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["disabled", "aria-disabled", "aria-busy", "class"],
+      });
+      const poller = setInterval(check, 250);
+      const timer = setTimeout(() => done(false), timeoutMs);
+    });
   }
 
   function triggerEnterOnComposer() {
@@ -373,24 +427,47 @@
       return;
     }
 
-    uploadedInBurst = 0;
-    let sendBtn = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      await new Promise((r) => setTimeout(r, 200));
-      if (attempt === 4) {
-        ensurePromptTextIfEmpty("tool results attached");
-      }
-      sendBtn = findSendButton();
-      if (sendBtn) break;
+    // wait for any active upload spinner to finish first
+    await waitForCondition(() => inFlightCount > 0 || !hasPendingUploadSpinner(), 8000);
+    if (inFlightCount > 0) return;
+
+    // if send button is still disabled because composer text is empty, populate minimal prompt text
+    if (!findSendButton()) {
+      ensurePromptTextIfEmpty("tool results attached");
     }
 
-    if (sendBtn) {
-      sendBtn.click();
-    } else {
-      console.warn("[browser-mcp] send button not ready, falling back to Enter key");
+    const ready = await waitForCondition(
+      () => inFlightCount > 0 || (Boolean(findSendButton()) && !hasPendingUploadSpinner()),
+      10000
+    );
+    if (inFlightCount > 0) return;
+    if (!ready) {
+      console.warn("[browser-mcp] send button never became ready; trying Enter fallback");
       ensurePromptTextIfEmpty("tool results attached");
       triggerEnterOnComposer();
+      uploadedInBurst = 0;
+      return;
     }
+
+    // click send and verify the composer/attachments actually cleared, retrying up to 3 times
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (inFlightCount > 0) return;
+      const btn = findSendButton();
+      if (btn) {
+        btn.click();
+      } else {
+        triggerEnterOnComposer();
+      }
+
+      const cleared = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
+      if (cleared) {
+        uploadedInBurst = 0;
+        return;
+      }
+    }
+
+    console.warn("[browser-mcp] auto-send attempted 3 times but composer did not clear");
+    uploadedInBurst = 0;
   }
 
   function scheduleAutoSend() {
@@ -398,7 +475,7 @@
     autoSendTimer = setTimeout(() => {
       autoSendTimer = null;
       tryAutoSendWhenIdle();
-    }, 350);
+    }, 120);
   }
 
   async function runCall(codeEl, call) {
