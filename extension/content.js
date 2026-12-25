@@ -299,10 +299,26 @@
     });
   }
 
+  function placeCaretAtEnd(el) {
+    el.focus();
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
   function triggerEnterOnComposer() {
     const composer = findComposer();
     if (!composer) return;
-    composer.focus();
+    placeCaretAtEnd(composer);
     const evInit = {
       key: "Enter",
       code: "Enter",
@@ -478,46 +494,19 @@
       return;
     }
 
-    // wait for any active upload spinner to finish first
-    await waitForCondition(() => inFlightCount > 0 || !hasPendingUploadSpinner(), 8000);
+    // give the site a brief moment to register the attached file chips, then focus composer and press Enter
+    await new Promise((r) => setTimeout(r, 350));
     if (inFlightCount > 0) return;
 
-    // if send button is still disabled because composer text is empty, populate minimal prompt text
-    if (!findSendButton()) {
-      ensurePromptTextIfEmpty("tool results attached");
-    }
+    ensurePromptTextIfEmpty("tool results attached");
+    triggerEnterOnComposer();
 
-    const ready = await waitForCondition(
-      () => inFlightCount > 0 || (Boolean(findSendButton()) && !hasPendingUploadSpinner()),
-      10000
-    );
-    if (inFlightCount > 0) return;
-    if (!ready) {
-      console.warn("[browser-mcp] send button never became ready; trying Enter fallback");
-      ensurePromptTextIfEmpty("tool results attached");
-      triggerEnterOnComposer();
-      uploadedInBurst = 0;
-      return;
-    }
-
-    // click send and verify the composer/attachments actually cleared, retrying up to 3 times
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (inFlightCount > 0) return;
+    // if the site still hasn't cleared the composer (e.g. Enter didn't submit), fall back to clicking Send
+    const cleared = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
+    if (!cleared && inFlightCount === 0) {
       const btn = findSendButton();
-      if (btn) {
-        btn.click();
-      } else {
-        triggerEnterOnComposer();
-      }
-
-      const cleared = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
-      if (cleared) {
-        uploadedInBurst = 0;
-        return;
-      }
+      if (btn) btn.click();
     }
-
-    console.warn("[browser-mcp] auto-send attempted 3 times but composer did not clear");
     uploadedInBurst = 0;
   }
 
