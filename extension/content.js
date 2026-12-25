@@ -32,19 +32,59 @@
     }
   }
 
-  function markHashSeen(raw) {
+  function loadSeenCounts() {
     try {
-      const set = loadSeenHashes();
-      set.add(hashStr(raw.trim()));
-      const trimmed = Array.from(set).slice(-300);
-      sessionStorage.setItem(seenStorageKey(), JSON.stringify(trimmed));
+      return JSON.parse(sessionStorage.getItem(`${seenStorageKey()}_counts`)) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  // 1 for the first block with this text on the page, 2 for the next identical one, and so on
+  function occurrenceOf(raw, codeEl) {
+    const text = raw.trim();
+    const same = Array.from(document.querySelectorAll("pre code")).filter(
+      (b) => !b.closest(".bmcp-status-line") && (b.textContent || "").trim() === text
+    );
+    return same.indexOf(codeEl) + 1;
+  }
+
+  function markHashSeen(raw, codeEl) {
+    try {
+      const counts = loadSeenCounts();
+      const key = hashStr(raw.trim());
+      counts[key] = Math.max(counts[key] || 0, occurrenceOf(raw, codeEl));
+      sessionStorage.setItem(`${seenStorageKey()}_counts`, JSON.stringify(counts));
     } catch {
       // ignore storage quota errors
     }
   }
 
-  function isHashSeen(raw) {
-    return loadSeenHashes().has(hashStr(raw.trim()));
+  function isHashSeen(raw, codeEl) {
+    return occurrenceOf(raw, codeEl) <= (loadSeenCounts()[hashStr(raw.trim())] || 0);
+  }
+
+  function isInsideUserMessage(el) {
+    return Boolean(
+      el.closest(
+        [
+          "user-query",
+          ".user-query-container",
+          '[data-is-user-message="true"]',
+          '[data-testid="user-message"]',
+          '[data-message-author-role="user"]',
+        ].join(",")
+      )
+    );
+  }
+
+  function isExampleOrDocBlock(codeEl, raw) {
+    if (raw.includes("0123456789abcdef0123456789abcdef")) return true;
+    const msgContainer = codeEl.closest("model-response, .response-container, article, [data-message-author-role='assistant']");
+    if (msgContainer && (msgContainer.textContent || "").includes("Local Bridge Tool Protocol")) {
+      return true;
+    }
+    return false;
   }
 
   function isAiGeneratingNow() {
@@ -640,7 +680,7 @@
       if (!latestCall) return;
 
       EXECUTED_TEXT.set(codeEl, latestRaw);
-      markHashSeen(latestRaw);
+      markHashSeen(latestRaw, codeEl);
       runCall(codeEl, latestCall);
     }, delay);
 
@@ -667,12 +707,16 @@
       const call = parseToolCall(raw);
       if (!call) continue;
 
-      // a block we saw unfinished is streaming live, so it is new even if its text repeats
-      if (!raw.trimEnd().endsWith("[/local_tool_" + "call]")) codeEl.bmcpLive = true;
-
-      if (!codeEl.bmcpLive && (isHashSeen(raw) || (withinHydrationWindow && !generating))) {
+      // never execute examples pasted in user messages or quoted from AGENT_INSTRUCTIONS.md
+      if (isInsideUserMessage(codeEl) || isExampleOrDocBlock(codeEl, raw)) {
         EXECUTED_TEXT.set(codeEl, raw);
-        markHashSeen(raw);
+        setStatus(codeEl, "instruction / user block (ignored)", "idle");
+        continue;
+      }
+
+      // skip historical blocks only during initial page/route hydration when not actively streaming
+      if (withinHydrationWindow && !generating) {
+        EXECUTED_TEXT.set(codeEl, raw);
         setStatus(codeEl, `historical ${call.kind} (skipped)`, "idle");
         continue;
       }
@@ -680,6 +724,19 @@
       scheduleExecution(codeEl, raw, call);
     }
   }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || msg.type !== "ATTACH_INSTRUCTIONS") return;
+    uploadTxtFile("AGENT_INSTRUCTIONS.md", msg.text || "")
+      .then((res) => {
+        if (res.ok) {
+          ensurePromptTextIfEmpty("Use the attached AGENT_INSTRUCTIONS.md tool protocol.");
+        }
+        sendResponse(res);
+      })
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  });
 
   function scheduleScan() {
     if (scanTimer) return;

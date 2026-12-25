@@ -7,6 +7,16 @@
   "host_permissions": [
     "http://127.0.0.1:49300/*"
   ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Browser MCP Bridge"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["instructions.md"],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -15,7 +25,8 @@
       "matches": [
         "https://gemini.google.com/*",
         "https://claude.ai/*",
-        "https://chat.mistral.ai/*"
+        "https://chat.mistral.ai/*",
+        "https://chatgpt.com/*"
       ],
       "js": ["content.js"],
       "css": ["styles.css"],

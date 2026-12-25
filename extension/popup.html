@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Browser MCP Bridge</title>
+    <style>
+      body {
+        width: 260px;
+        margin: 0;
+        padding: 12px;
+        background: #0d0f12;
+        color: #e4e4e7;
+        font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        font-size: 11px;
+      }
+      .status {
+        font-size: 10px;
+        color: #a1a1aa;
+      }
+      .status.ok {
+        color: #6ee7b7;
+      }
+      .status.err {
+        color: #fca5a5;
+      }
+      button {
+        width: 100%;
+        padding: 8px 10px;
+        margin-bottom: 6px;
+        background: #18181b;
+        color: #f4f4f5;
+        border: 1px solid #3f3f46;
+        cursor: pointer;
+        font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+      button:hover {
+        border-color: #71717a;
+        background: #27272a;
+      }
+      button.primary {
+        border-color: #10b981;
+        color: #6ee7b7;
+      }
+      #msg {
+        margin-top: 6px;
+        font-size: 11px;
+        color: #a1a1aa;
+        min-height: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <span class="title">browser-mcp</span>
+      <span id="bridge-status" class="status">checking...</span>
+    </div>
+    <button id="send-instructions" class="primary" type="button">Send Agent Instructions</button>
+    <button id="copy-instructions" type="button">Copy Instructions</button>
+    <div id="msg"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
