@@ -160,16 +160,42 @@
             parseCmdCall(raw) ||
             parseViewCall(raw));
     }
-    function sendBg(type, payload) {
+    function sendBg(type, payload, timeoutMs = 20000) {
         return new Promise((resolve) => {
-            chrome.runtime.sendMessage({ type, payload }, (response) => {
-                if (chrome.runtime.lastError) {
-                    resolve({ ok: false, error: chrome.runtime.lastError.message });
-                }
-                else {
-                    resolve(response ?? { ok: false, error: "empty extension response" });
-                }
-            });
+            let settled = false;
+            const timer = window.setTimeout(() => {
+                if (settled)
+                    return;
+                settled = true;
+                console.error(`[browser-mcp] sendBg(${type}) timed out after ${timeoutMs}ms`);
+                resolve({
+                    ok: false,
+                    error: `extension bridge timed out after ${Math.round(timeoutMs / 1000)}s`,
+                });
+            }, timeoutMs);
+            try {
+                chrome.runtime.sendMessage({ type, payload }, (response) => {
+                    if (settled)
+                        return;
+                    settled = true;
+                    clearTimeout(timer);
+                    if (chrome.runtime.lastError) {
+                        console.error(`[browser-mcp] sendBg(${type}) runtime error:`, chrome.runtime.lastError.message);
+                        resolve({ ok: false, error: chrome.runtime.lastError.message });
+                    }
+                    else {
+                        resolve(response ?? { ok: false, error: "empty extension response" });
+                    }
+                });
+            }
+            catch (err) {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                console.error(`[browser-mcp] sendBg(${type}) threw:`, err);
+                resolve({ ok: false, error: String(err) });
+            }
         });
     }
     function findComposer() {
@@ -557,11 +583,17 @@
                                 start_line: call.start_line,
                                 end_line: call.end_line,
                             };
-                res = await sendBg(msgType, payload);
+                const timeoutMs = call.kind === "cmd" && !call.background
+                    ? ((call.timeout_secs ?? 60) + 20) * 1000
+                    : 20000;
+                console.info(`[browser-mcp] executing ${label}`, payload);
+                res = await sendBg(msgType, payload, timeoutMs);
+                console.info(`[browser-mcp] result for ${label}:`, res);
             }
             const filename = buildTxtFilename(call);
             const resultText = formatResult(call, res);
             const upload = await uploadTxtFile(filename, resultText);
+            console.info(`[browser-mcp] upload ${filename}:`, upload);
             if (!upload.ok) {
                 setStatus(codeEl, `${label} -> upload failed: ${upload.error}`, "error");
                 return;
@@ -573,6 +605,10 @@
             else {
                 setStatus(codeEl, `${label} -> attached ${filename}`, "ok");
             }
+        }
+        catch (err) {
+            console.error(`[browser-mcp] runCall(${label}) failed:`, err);
+            setStatus(codeEl, `${label} -> failed: ${String(err)}`, "error");
         }
         finally {
             inFlightCount = Math.max(0, inFlightCount - 1);
