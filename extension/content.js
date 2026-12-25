@@ -621,8 +621,14 @@
     const prevTimer = DEBOUNCE_TIMERS.get(codeEl);
     if (prevTimer) clearTimeout(prevTimer);
 
-    const isExplicitlyClosed = raw.includes("[/local_tool_call");
-    const delay = isExplicitlyClosed ? 150 : 900;
+    // never run a half-streamed block: the closing tag must be at the very end
+    const closingTag = "[/local_tool_" + "call]";
+    if (!raw.trimEnd().endsWith(closingTag)) {
+      SCHEDULED_TEXT.delete(codeEl);
+      setStatus(codeEl, "waiting for closing tag...", "idle");
+      return;
+    }
+    const delay = 150;
 
     setStatus(codeEl, `detected ${call.kind}, waiting for stream settle...`, "idle");
 
@@ -661,7 +667,10 @@
       const call = parseToolCall(raw);
       if (!call) continue;
 
-      if (isHashSeen(raw) || (withinHydrationWindow && !generating)) {
+      // a block we saw unfinished is streaming live, so it is new even if its text repeats
+      if (!raw.trimEnd().endsWith("[/local_tool_" + "call]")) codeEl.bmcpLive = true;
+
+      if (!codeEl.bmcpLive && (isHashSeen(raw) || (withinHydrationWindow && !generating))) {
         EXECUTED_TEXT.set(codeEl, raw);
         markHashSeen(raw);
         setStatus(codeEl, `historical ${call.kind} (skipped)`, "idle");
