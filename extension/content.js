@@ -1,9 +1,12 @@
 (() => {
-  // tracks code blocks already executed or currently queued so streaming updates do not double-fire
+  // tracks code blocks already executed, scheduled, or present on initial page load
   const EXECUTED_TEXT = new WeakMap();
+  const SCHEDULED_TEXT = new WeakMap();
   const DEBOUNCE_TIMERS = new WeakMap();
   const PENDING_QUEUE = [];
   let isDraining = false;
+  let scanTimer = null;
+  let initialScanDone = false;
 
   function parseViewCall(raw) {
     const text = raw.trim();
@@ -125,7 +128,7 @@
   function findSendButton() {
     const selectors = [
       'button[data-testid="send-button"]',
-      'button.send-button',
+      "button.send-button",
       'button[aria-label*="Send" i]',
       'button[type="submit"]',
     ];
@@ -140,7 +143,6 @@
     return null;
   }
 
-  // formats tool call response into a clean txt file body so chat stays uncluttered
   function formatResult(call, res) {
     if (call.kind === "view") {
       const header = `[local_tool_result kind="view" path="${res.path ?? call.path}" total_lines=${res.total_lines ?? "?"} sha256=${res.sha256 ?? ""}]`;
@@ -174,7 +176,11 @@
   function buildTxtFilename(call) {
     const stamp = Date.now().toString().slice(-5);
     if (call.kind === "cmd") {
-      const slug = call.command.replace(/[^a-z0-9]+/gi, "_").replace(/^_|_$/g, "").slice(0, 24) || "cmd";
+      const slug =
+        call.command
+          .replace(/[^a-z0-9]+/gi, "_")
+          .replace(/^_|_$/g, "")
+          .slice(0, 24) || "cmd";
       return `tool_cmd_${slug}_${stamp}.txt`;
     }
     const base = (call.path || "file").split(/[\\/]/).pop() || "file";
@@ -182,13 +188,11 @@
     return `tool_${call.kind}_${safe}_${stamp}.txt`;
   }
 
-  // attaches the generated .txt file via file input, drag-drop, or clipboard paste so ai platforms receive it as a file upload
   async function uploadTxtFile(filename, content) {
     const file = new File([content], filename, { type: "text/plain" });
     const dt = new DataTransfer();
     dt.items.add(file);
 
-    // 1. try hidden or visible file input used by claude / gemini / mistral
     const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
     for (const input of fileInputs) {
       try {
@@ -208,7 +212,6 @@
 
     composer.focus();
 
-    // 2. try paste event with file payload
     try {
       const pasteEvent = new ClipboardEvent("paste", {
         clipboardData: dt,
@@ -221,12 +224,13 @@
       console.warn("[browser-mcp] paste-file failed, trying drop:", err);
     }
 
-    // 3. try drag-and-drop onto composer
     try {
       const dropTarget = composer.closest("form") || composer.parentElement || composer;
       dropTarget.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt, bubbles: true }));
       dropTarget.dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, bubbles: true }));
-      dropTarget.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      dropTarget.dispatchEvent(
+        new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true })
+      );
       return { ok: true, method: "drop-file" };
     } catch (err) {
       return { ok: false, error: String(err) };
@@ -262,18 +266,20 @@
       bar.className = "bmcp-status-line";
       container.prepend(bar);
     }
-    bar.dataset.tone = tone;
-    bar.textContent = `[bmcp] ${text}`;
+    const nextText = `[bmcp] ${text}`;
+    if (bar.dataset.tone !== tone) bar.dataset.tone = tone;
+    if (bar.textContent !== nextText) bar.textContent = nextText;
   }
 
   async function executeCall(item) {
     const { codeEl, call } = item;
-    const label =
-      call.kind === "cmd"
-        ? `cmd: ${call.command}`
-        : `${call.kind}: ${call.path}`;
+    const label = call.kind === "cmd" ? `cmd: ${call.command}` : `${call.kind}: ${call.path}`;
 
-    setStatus(codeEl, call.kind === "cmd" ? `awaiting permission / running ${label}...` : `running ${label}...`, "running");
+    setStatus(
+      codeEl,
+      call.kind === "cmd" ? `awaiting permission / running ${label}...` : `running ${label}...`,
+      "running"
+    );
 
     const msgType =
       call.kind === "edit" ? "EDIT_FILE" : call.kind === "cmd" ? "EXEC_CMD" : "READ_FILE";
@@ -335,7 +341,6 @@
       if (uploadedCount > 0) {
         const modeRes = await sendBg("GET_MODE");
         if (modeRes && modeRes.auto_send) {
-          // give the host web app time to process the attached .txt file(s) before clicking send
           await new Promise((r) => setTimeout(r, 500));
           ensurePromptTextIfEmpty("tool results attached");
           await new Promise((r) => setTimeout(r, 200));
@@ -356,6 +361,10 @@
   }
 
   function scheduleExecution(codeEl, raw, call) {
+    // guard against re-scheduling identical text while status updates mutate the dom
+    if (SCHEDULED_TEXT.get(codeEl) === raw) return;
+    SCHEDULED_TEXT.set(codeEl, raw);
+
     const prevTimer = DEBOUNCE_TIMERS.get(codeEl);
     if (prevTimer) clearTimeout(prevTimer);
 
@@ -380,7 +389,7 @@
   }
 
   function scan() {
-    const blocks = document.querySelectorAll("pre code, code");
+    const blocks = document.querySelectorAll("pre code");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
       const raw = codeEl.textContent || "";
@@ -390,15 +399,42 @@
       const call = parseToolCall(raw);
       if (!call) continue;
 
+      // skip historical blocks already present when the tab first loads
+      if (!initialScanDone) {
+        EXECUTED_TEXT.set(codeEl, raw);
+        setStatus(codeEl, `historical ${call.kind} (skipped on load)`, "idle");
+        continue;
+      }
+
       scheduleExecution(codeEl, raw, call);
     }
+    initialScanDone = true;
   }
 
-  const observer = new MutationObserver(() => scan());
+  function scheduleScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      scan();
+    }, 250);
+  }
+
+  // throttle dom scans and ignore our own status-line mutations
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.target instanceof Element && m.target.closest(".bmcp-status-line")) {
+        continue;
+      }
+      scheduleScan();
+      break;
+    }
+  });
+
   observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
-    characterData: true,
   });
-  scan();
+
+  // mark existing history after initial render settles
+  setTimeout(scan, 800);
 })();
