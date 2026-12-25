@@ -486,6 +486,15 @@
     if (bar.textContent !== nextText) bar.textContent = nextText;
   }
 
+  // declining buffer per attached file: 1000ms + 500ms + 250ms + ... so multi-file bursts register before enter
+  function calcAttachBufferMs(fileCount) {
+    let total = 0;
+    for (let i = 0; i < fileCount; i++) {
+      total += Math.max(50, Math.round(1000 / Math.pow(2, i)));
+    }
+    return total;
+  }
+
   async function tryAutoSendWhenIdle() {
     if (inFlightCount > 0 || uploadedInBurst === 0) return;
     const modeRes = await sendBg("GET_MODE");
@@ -494,8 +503,8 @@
       return;
     }
 
-    // give the site a brief moment to register the attached file chips, then focus composer and press Enter
-    await new Promise((r) => setTimeout(r, 350));
+    const bufferMs = calcAttachBufferMs(uploadedInBurst);
+    await new Promise((r) => setTimeout(r, bufferMs));
     if (inFlightCount > 0) return;
 
     ensurePromptTextIfEmpty("tool results attached");
