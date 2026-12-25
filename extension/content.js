@@ -451,8 +451,22 @@
     const dt = new DataTransfer();
     dt.items.add(file);
 
-    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
-    for (const input of fileInputs) {
+    const composer = findComposer();
+    const form = composer?.closest("form");
+    const candidateInputs = [
+      ...(form ? Array.from(form.querySelectorAll('input[type="file"]')) : []),
+      ...Array.from(document.querySelectorAll('input[type="file"]')),
+    ];
+    const seenInputs = new Set();
+
+    for (const input of candidateInputs) {
+      if (seenInputs.has(input)) continue;
+      seenInputs.add(input);
+      const accept = (input.getAttribute("accept") || "").toLowerCase();
+      // skip image/media-only file inputs (e.g. chatgpt's image upload input)
+      if (accept && accept.includes("image/") && !accept.includes("text") && !accept.includes("*/*")) {
+        continue;
+      }
       try {
         input.files = dt.files;
         input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -463,7 +477,6 @@
       }
     }
 
-    const composer = findComposer();
     if (!composer) {
       return { ok: false, error: "no file input or composer found" };
     }
@@ -483,7 +496,7 @@
     }
 
     try {
-      const dropTarget = composer.closest("form") || composer.parentElement || composer;
+      const dropTarget = form || composer.parentElement || composer;
       dropTarget.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt, bubbles: true }));
       dropTarget.dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, bubbles: true }));
       dropTarget.dispatchEvent(
