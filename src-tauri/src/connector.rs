@@ -1,9 +1,9 @@
 use crate::tools::{
-    build_edit_diff, relative_dir_key, resolve_jailed_path, run_shell_command, save_allowed_cmds,
-    sha256_hex, EditDiffEvent,
+    build_edit_diff, relative_dir_key, resolve_jailed_path, run_shell_command_cancellable,
+    save_allowed_cmds, sha256_hex, EditDiffEvent,
 };
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{Method, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -35,6 +35,30 @@ pub struct ApprovalDecision {
     pub scope: String, // "once" | "session" | "forever" | "deny"
 }
 
+/// live handle for an in-flight shell command so tauri ui or /cmd/kill can terminate it
+pub struct RunningCmdHandle {
+    pub id: String,
+    pub command: String,
+    pub scope: String,
+    pub started_at_ms: u64,
+    pub kill_tx: Option<oneshot::Sender<()>>,
+}
+
+/// snapshot returned by /cmd/status and get_running_cmds
+#[derive(Serialize, Clone, Debug)]
+pub struct CmdStatusSnapshot {
+    pub id: String,
+    pub command: String,
+    pub status: String, // "running" | "done" | "killed" | "error"
+    pub scope: String,
+    pub started_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub exit_code: Option<i32>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub error: Option<String>,
+}
+
 /// shared bridge state accessed by both axum http handlers and tauri ipc commands in lib.rs
 #[derive(Clone)]
 pub struct BridgeState {
@@ -44,6 +68,8 @@ pub struct BridgeState {
     pub approved_dirs: Arc<Mutex<HashSet<String>>>,
     pub session_cmds: Arc<Mutex<HashSet<String>>>,
     pub forever_cmds: Arc<Mutex<HashSet<String>>>,
+    pub running_cmds: Arc<Mutex<HashMap<String, RunningCmdHandle>>>,
+    pub finished_cmds: Arc<Mutex<HashMap<String, CmdStatusSnapshot>>>,
     pub forever_cmds_path: PathBuf,
     pub auto_read_in_approved_dirs: Arc<AtomicBool>,
     pub auto_approve_edits: Arc<AtomicBool>,
@@ -97,16 +123,36 @@ pub struct CmdRequest {
     pub command: String,
     pub origin: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub background: Option<bool>,
 }
 
 #[derive(Serialize)]
 pub struct CmdResponse {
     pub ok: bool,
+    pub id: Option<String>,
+    pub status: Option<String>,
     pub command: String,
     pub exit_code: Option<i32>,
     pub stdout: Option<String>,
     pub stderr: Option<String>,
     pub duration_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CmdStatusQuery {
+    pub id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CmdKillRequest {
+    pub id: String,
+}
+
+#[derive(Serialize)]
+pub struct CmdKillResponse {
+    pub ok: bool,
+    pub id: String,
     pub error: Option<String>,
 }
 
@@ -218,6 +264,8 @@ pub fn spawn_connector(state: BridgeState) {
             .route("/read", post(read_file))
             .route("/edit", post(edit_file))
             .route("/cmd", post(exec_cmd))
+            .route("/cmd/status", get(cmd_status_http))
+            .route("/cmd/kill", post(cmd_kill_http))
             .layer(cors)
             .with_state(state);
 
@@ -695,7 +743,260 @@ async fn edit_file(
     )
 }
 
-#[tracing::instrument(level = "info", skip(state, req), fields(command = %req.command))]
+/// runs a permitted command while registering its kill handle in running_cmds and recording final status
+#[tracing::instrument(level = "info", skip(state, root), fields(id = %id, command = %cmd_trimmed, scope = %scope))]
+async fn run_tracked_cmd(
+    state: BridgeState,
+    id: String,
+    root: PathBuf,
+    cmd_trimmed: String,
+    scope: String,
+    timeout: u64,
+) -> (StatusCode, Json<CmdResponse>) {
+    let started_at_ms = now_ms();
+    let (kill_tx, kill_rx) = oneshot::channel::<()>();
+
+    state.running_cmds.lock().await.insert(
+        id.clone(),
+        RunningCmdHandle {
+            id: id.clone(),
+            command: cmd_trimmed.clone(),
+            scope: scope.clone(),
+            started_at_ms,
+            kill_tx: Some(kill_tx),
+        },
+    );
+
+    emit_loud(
+        &state.app,
+        "cmd-started",
+        CmdStatusSnapshot {
+            id: id.clone(),
+            command: cmd_trimmed.clone(),
+            status: "running".into(),
+            scope: scope.clone(),
+            started_at_ms,
+            elapsed_ms: 0,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            error: None,
+        },
+    );
+
+    let res = run_shell_command_cancellable(&root, &cmd_trimmed, timeout, kill_rx).await;
+    state.running_cmds.lock().await.remove(&id);
+    let ts = now_ms();
+
+    match res {
+        Ok(out) => {
+            let final_status = if out.killed {
+                "killed"
+            } else if out.exit_code == 0 {
+                "done"
+            } else {
+                "error"
+            };
+            let err_msg = if out.killed {
+                Some("command killed".into())
+            } else if out.exit_code == 0 {
+                None
+            } else {
+                Some(format!("exited with code {}", out.exit_code))
+            };
+
+            let snap = CmdStatusSnapshot {
+                id: id.clone(),
+                command: cmd_trimmed.clone(),
+                status: final_status.into(),
+                scope: scope.clone(),
+                started_at_ms,
+                elapsed_ms: out.duration_ms,
+                exit_code: Some(out.exit_code),
+                stdout: Some(out.stdout.clone()),
+                stderr: Some(out.stderr.clone()),
+                error: err_msg.clone(),
+            };
+            state.finished_cmds.lock().await.insert(id.clone(), snap.clone());
+            emit_loud(&state.app, "cmd-finished", snap);
+
+            emit_loud(
+                &state.app,
+                "cmd-output",
+                CmdOutputEvent {
+                    id: id.clone(),
+                    command: cmd_trimmed.clone(),
+                    exit_code: out.exit_code,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                    duration_ms: out.duration_ms,
+                    scope: scope.clone(),
+                    timestamp_ms: ts,
+                },
+            );
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id: id.clone(),
+                    kind: "cmd".into(),
+                    target: cmd_trimmed.clone(),
+                    status: if !out.killed && out.exit_code == 0 {
+                        "ok".into()
+                    } else {
+                        "error".into()
+                    },
+                    detail: if out.killed {
+                        format!("killed ({}ms, {scope})", out.duration_ms)
+                    } else {
+                        format!("exit {} ({}ms, {scope})", out.exit_code, out.duration_ms)
+                    },
+                    timestamp_ms: ts,
+                },
+            );
+
+            (
+                StatusCode::OK,
+                Json(CmdResponse {
+                    ok: !out.killed && out.exit_code == 0,
+                    id: Some(id),
+                    status: Some(final_status.into()),
+                    command: cmd_trimmed,
+                    exit_code: Some(out.exit_code),
+                    stdout: Some(out.stdout),
+                    stderr: Some(out.stderr),
+                    duration_ms: Some(out.duration_ms),
+                    error: err_msg,
+                }),
+            )
+        }
+        Err(e) => {
+            let snap = CmdStatusSnapshot {
+                id: id.clone(),
+                command: cmd_trimmed.clone(),
+                status: "error".into(),
+                scope: scope.clone(),
+                started_at_ms,
+                elapsed_ms: ts.saturating_sub(started_at_ms),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                error: Some(e.clone()),
+            };
+            state.finished_cmds.lock().await.insert(id.clone(), snap.clone());
+            emit_loud(&state.app, "cmd-finished", snap);
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id: id.clone(),
+                    kind: "cmd".into(),
+                    target: cmd_trimmed.clone(),
+                    status: "error".into(),
+                    detail: e.clone(),
+                    timestamp_ms: ts,
+                },
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(CmdResponse {
+                    ok: false,
+                    id: Some(id),
+                    status: Some("error".into()),
+                    command: cmd_trimmed,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    duration_ms: None,
+                    error: Some(e),
+                }),
+            )
+        }
+    }
+}
+
+/// triggers cancellation on a running command handle; shared by tauri ipc and http /cmd/kill
+#[tracing::instrument(level = "info", skip(state), fields(id = %id))]
+pub async fn kill_cmd_by_id(state: &BridgeState, id: &str) -> Result<(), String> {
+    let mut guard = state.running_cmds.lock().await;
+    let handle = guard
+        .get_mut(id)
+        .ok_or_else(|| format!("no running command with id {id}"))?;
+    if let Some(tx) = handle.kill_tx.take() {
+        let _ = tx.send(());
+        Ok(())
+    } else {
+        Err(format!("kill already requested for {id}"))
+    }
+}
+
+#[tracing::instrument(level = "debug", skip(state, query))]
+async fn cmd_status_http(
+    State(state): State<BridgeState>,
+    Query(query): Query<CmdStatusQuery>,
+) -> Json<Vec<CmdStatusSnapshot>> {
+    let now = now_ms();
+    let mut out = Vec::new();
+
+    {
+        let running = state.running_cmds.lock().await;
+        for h in running.values() {
+            if query.id.as_ref().is_none_or(|target| target == &h.id) {
+                out.push(CmdStatusSnapshot {
+                    id: h.id.clone(),
+                    command: h.command.clone(),
+                    status: "running".into(),
+                    scope: h.scope.clone(),
+                    started_at_ms: h.started_at_ms,
+                    elapsed_ms: now.saturating_sub(h.started_at_ms),
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    {
+        let finished = state.finished_cmds.lock().await;
+        for snap in finished.values() {
+            if query.id.as_ref().is_none_or(|target| target == &snap.id) {
+                out.push(snap.clone());
+            }
+        }
+    }
+
+    out.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    Json(out)
+}
+
+#[tracing::instrument(level = "info", skip(state, req), fields(id = %req.id))]
+async fn cmd_kill_http(
+    State(state): State<BridgeState>,
+    Json(req): Json<CmdKillRequest>,
+) -> (StatusCode, Json<CmdKillResponse>) {
+    match kill_cmd_by_id(&state, &req.id).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(CmdKillResponse {
+                ok: true,
+                id: req.id,
+                error: None,
+            }),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(CmdKillResponse {
+                ok: false,
+                id: req.id,
+                error: Some(e),
+            }),
+        ),
+    }
+}
+
+#[tracing::instrument(level = "info", skip(state, req), fields(command = %req.command, background = ?req.background))]
 async fn exec_cmd(
     State(state): State<BridgeState>,
     Json(req): Json<CmdRequest>,
@@ -707,6 +1008,8 @@ async fn exec_cmd(
             StatusCode::BAD_REQUEST,
             Json(CmdResponse {
                 ok: false,
+                id: Some(id),
+                status: Some("error".into()),
                 command: req.command,
                 exit_code: None,
                 stdout: None,
@@ -743,7 +1046,7 @@ async fn exec_cmd(
                 &state.app,
                 "bridge-activity",
                 BridgeActivityEvent {
-                    id,
+                    id: id.clone(),
                     kind: "cmd".into(),
                     target: cmd_trimmed.clone(),
                     status: "denied".into(),
@@ -755,6 +1058,8 @@ async fn exec_cmd(
                 StatusCode::FORBIDDEN,
                 Json(CmdResponse {
                     ok: false,
+                    id: Some(id),
+                    status: Some("denied".into()),
                     command: cmd_trimmed,
                     exit_code: None,
                     stdout: None,
@@ -787,77 +1092,30 @@ async fn exec_cmd(
     let root = state.root.lock().await.clone();
     let timeout = req.timeout_secs.unwrap_or(60).clamp(1, 300);
 
-    match run_shell_command(&root, &cmd_trimmed, timeout).await {
-        Ok(out) => {
-            let ts = now_ms();
-            emit_loud(
-                &state.app,
-                "cmd-output",
-                CmdOutputEvent {
-                    id: id.clone(),
-                    command: cmd_trimmed.clone(),
-                    exit_code: out.exit_code,
-                    stdout: out.stdout.clone(),
-                    stderr: out.stderr.clone(),
-                    duration_ms: out.duration_ms,
-                    scope: scope.clone(),
-                    timestamp_ms: ts,
-                },
-            );
-            emit_loud(
-                &state.app,
-                "bridge-activity",
-                BridgeActivityEvent {
-                    id,
-                    kind: "cmd".into(),
-                    target: cmd_trimmed.clone(),
-                    status: if out.exit_code == 0 { "ok".into() } else { "error".into() },
-                    detail: format!("exit {} ({}ms, {scope})", out.exit_code, out.duration_ms),
-                    timestamp_ms: ts,
-                },
-            );
-            (
-                StatusCode::OK,
-                Json(CmdResponse {
-                    ok: out.exit_code == 0,
-                    command: cmd_trimmed,
-                    exit_code: Some(out.exit_code),
-                    stdout: Some(out.stdout),
-                    stderr: Some(out.stderr),
-                    duration_ms: Some(out.duration_ms),
-                    error: if out.exit_code == 0 {
-                        None
-                    } else {
-                        Some(format!("exited with code {}", out.exit_code))
-                    },
-                }),
-            )
-        }
-        Err(e) => {
-            emit_loud(
-                &state.app,
-                "bridge-activity",
-                BridgeActivityEvent {
-                    id,
-                    kind: "cmd".into(),
-                    target: cmd_trimmed.clone(),
-                    status: "error".into(),
-                    detail: e.clone(),
-                    timestamp_ms: now_ms(),
-                },
-            );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(CmdResponse {
-                    ok: false,
-                    command: cmd_trimmed,
-                    exit_code: None,
-                    stdout: None,
-                    stderr: None,
-                    duration_ms: None,
-                    error: Some(e),
-                }),
-            )
-        }
+    if req.background.unwrap_or(false) {
+        let state_bg = state.clone();
+        let id_bg = id.clone();
+        let cmd_bg = cmd_trimmed.clone();
+        let scope_bg = scope.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = run_tracked_cmd(state_bg, id_bg, root, cmd_bg, scope_bg, timeout).await;
+        });
+
+        return (
+            StatusCode::ACCEPTED,
+            Json(CmdResponse {
+                ok: true,
+                id: Some(id),
+                status: Some("running".into()),
+                command: cmd_trimmed,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                duration_ms: None,
+                error: None,
+            }),
+        );
     }
+
+    run_tracked_cmd(state, id, root, cmd_trimmed, scope, timeout).await
 }

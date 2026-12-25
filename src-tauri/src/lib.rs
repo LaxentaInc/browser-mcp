@@ -2,8 +2,8 @@ mod connector;
 mod tools;
 
 use connector::{
-    current_mode_payload, spawn_connector, ApprovalDecision, BridgeModePayload, BridgeState,
-    PendingApprovalEvent,
+    current_mode_payload, kill_cmd_by_id, spawn_connector, ApprovalDecision, BridgeModePayload,
+    BridgeState, CmdStatusSnapshot, PendingApprovalEvent,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -188,6 +188,41 @@ async fn set_workspace_root(
     Ok(payload)
 }
 
+#[tauri::command]
+#[tracing::instrument(level = "info", skip(controls))]
+async fn kill_running_cmd(controls: State<'_, BridgeControls>, id: String) -> Result<(), String> {
+    kill_cmd_by_id(&controls.0, &id).await
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn get_running_cmds(
+    controls: State<'_, BridgeControls>,
+) -> Result<Vec<CmdStatusSnapshot>, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let running = controls.0.running_cmds.lock().await;
+    let mut list: Vec<CmdStatusSnapshot> = running
+        .values()
+        .map(|h| CmdStatusSnapshot {
+            id: h.id.clone(),
+            command: h.command.clone(),
+            status: "running".into(),
+            scope: h.scope.clone(),
+            started_at_ms: h.started_at_ms,
+            elapsed_ms: now.saturating_sub(h.started_at_ms),
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            error: None,
+        })
+        .collect();
+    list.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    Ok(list)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -237,6 +272,8 @@ pub fn run() {
                 approved_dirs,
                 session_cmds,
                 forever_cmds: Arc::new(Mutex::new(initial_forever)),
+                running_cmds: Arc::new(Mutex::new(HashMap::new())),
+                finished_cmds: Arc::new(Mutex::new(HashMap::new())),
                 forever_cmds_path,
                 auto_read_in_approved_dirs,
                 auto_approve_edits,
@@ -271,7 +308,9 @@ pub fn run() {
             get_allowed_cmds,
             get_bridge_mode,
             set_bridge_mode,
-            set_workspace_root
+            set_workspace_root,
+            kill_running_cmd,
+            get_running_cmds
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

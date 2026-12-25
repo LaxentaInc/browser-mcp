@@ -7,7 +7,7 @@ async function bridgeRequest(endpoint, method, payload) {
       method,
       headers: { "Content-Type": "application/json" },
     };
-    if (payload !== undefined) {
+    if (payload !== undefined && method !== "GET") {
       init.body = JSON.stringify(payload);
     }
     const res = await fetch(`${BRIDGE_URL}${endpoint}`, init);
@@ -26,11 +26,18 @@ async function bridgeRequest(endpoint, method, payload) {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return;
 
+  if (msg.type === "CMD_STATUS") {
+    const qs = msg.payload?.id ? `?id=${encodeURIComponent(msg.payload.id)}` : "";
+    bridgeRequest(`/cmd/status${qs}`, "GET").then(sendResponse);
+    return true;
+  }
+
   const routes = {
     GET_MODE: ["/mode", "GET"],
     READ_FILE: ["/read", "POST"],
     EDIT_FILE: ["/edit", "POST"],
     EXEC_CMD: ["/cmd", "POST"],
+    CMD_KILL: ["/cmd/kill", "POST"],
   };
 
   const route = routes[msg.type];

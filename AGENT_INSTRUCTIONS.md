@@ -65,9 +65,51 @@ cargo check --manifest-path src-tauri/Cargo.toml
 [/local_tool_call]
 ```
 
+### Background command (returns immediately with `id` so you can check status later)
+```text
+local_tool_call::cmd command="pnpm dev" background=true
+[/local_tool_call]
+```
+
 **Parameters:**
 - `command="..."` (optional if provided in the body): Command string to run.
 - `timeout=N` (optional, default `60`, max `300`): Timeout in seconds.
+- `background=true` (optional): Start in background and immediately return `{ id, status: "running" }`.
+
+---
+
+## 4. Check Command Status (`local_tool_call::cmd_status`)
+
+Check all running and recently finished commands, or filter by a specific `id`:
+
+```text
+local_tool_call::cmd_status id="1798184532992560400"
+[/local_tool_call]
+```
+
+Omit `id="..."` to list all running and recent commands.
+
+---
+
+## 5. Kill a Running Command (`local_tool_call::cmd_kill`)
+
+Terminate a running command and its child process tree by `id`:
+
+```text
+local_tool_call::cmd_kill id="1798184532992560400"
+[/local_tool_call]
+```
+
+---
+
+## 6. Wait / Timer (`local_tool_call::wait`)
+
+Pause for `1..30` seconds before attaching the result (useful when polling a background command):
+
+```text
+local_tool_call::wait seconds=5
+[/local_tool_call]
+```
 
 ---
 

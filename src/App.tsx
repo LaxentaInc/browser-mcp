@@ -42,6 +42,19 @@ type CmdOutputEvent = {
   timestamp_ms: number;
 };
 
+type CmdStatusSnapshot = {
+  id: string;
+  command: string;
+  status: string;
+  scope: string;
+  started_at_ms: number;
+  elapsed_ms: number;
+  exit_code: number | null;
+  stdout: string | null;
+  stderr: string | null;
+  error: string | null;
+};
+
 type BridgeActivityEvent = {
   id: string;
   kind: string;
@@ -74,6 +87,8 @@ function fmtTime(ms: number): string {
 
 export function App() {
   const [queue, setQueue] = useState<ApprovalReq[]>([]);
+  const [runningCmds, setRunningCmds] = useState<CmdStatusSnapshot[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [diffs, setDiffs] = useState<EditDiffEvent[]>([]);
   const [cmdOutputs, setCmdOutputs] = useState<CmdOutputEvent[]>([]);
   const [activity, setActivity] = useState<BridgeActivityEvent[]>([]);
@@ -117,11 +132,29 @@ export function App() {
       })
       .catch((err) => setIpcError(String(err)));
 
+    invoke<CmdStatusSnapshot[]>("get_running_cmds")
+      .then((list) => {
+        if (!cancelled) setRunningCmds(list);
+      })
+      .catch((err) => setIpcError(String(err)));
+
     listen<ApprovalReq>("read-approval-request", (event) => {
       if (cancelled) return;
       setQueue((prev) =>
         prev.some((x) => x.id === event.payload.id) ? prev : [...prev, event.payload]
       );
+    }).then((fn) => (cancelled ? fn() : unlisteners.push(fn)));
+
+    listen<CmdStatusSnapshot>("cmd-started", (event) => {
+      if (cancelled) return;
+      setRunningCmds((prev) =>
+        prev.some((x) => x.id === event.payload.id) ? prev : [event.payload, ...prev]
+      );
+    }).then((fn) => (cancelled ? fn() : unlisteners.push(fn)));
+
+    listen<CmdStatusSnapshot>("cmd-finished", (event) => {
+      if (cancelled) return;
+      setRunningCmds((prev) => prev.filter((x) => x.id !== event.payload.id));
     }).then((fn) => (cancelled ? fn() : unlisteners.push(fn)));
 
     listen<EditDiffEvent>("edit-diff", (event) => {
@@ -158,6 +191,20 @@ export function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    if (runningCmds.length === 0) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [runningCmds.length]);
+
+  async function killRunningCmd(id: string) {
+    try {
+      await invoke("kill_running_cmd", { id });
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  }
 
   async function decide(
     req: ApprovalReq,
@@ -284,6 +331,41 @@ export function App() {
         <div className="border-b border-rose-500/40 bg-rose-950/30 px-4 py-2 text-[11px] text-rose-300">
           {ipcError}
         </div>
+      )}
+
+      {/* Live Running Commands */}
+      {runningCmds.length > 0 && (
+        <section className="border-b border-sky-500/30 bg-[#0b1016] px-4 py-2.5">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-sky-300 uppercase">
+            <span>running commands ({runningCmds.length})</span>
+            <span>live</span>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {runningCmds.map((cmd) => {
+              const secs = Math.max(0, Math.floor((nowMs - cmd.started_at_ms) / 1000));
+              return (
+                <div
+                  key={cmd.id}
+                  className="flex items-center justify-between gap-3 border border-sky-500/25 bg-[#090c10] px-3 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] text-sky-200">$ {cmd.command}</div>
+                    <div className="text-[10px] text-zinc-500 tabular-nums">
+                      id: {cmd.id} | scope: {cmd.scope} | elapsed: {secs}s
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => killRunningCmd(cmd.id)}
+                    className="shrink-0 border border-rose-500/60 bg-rose-950/50 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-rose-300 uppercase hover:bg-rose-600 hover:text-zinc-950"
+                  >
+                    kill
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       {/* Pending Command / Gated Approval Queue */}

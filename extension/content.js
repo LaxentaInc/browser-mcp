@@ -3,8 +3,9 @@
   const EXECUTED_TEXT = new WeakMap();
   const SCHEDULED_TEXT = new WeakMap();
   const DEBOUNCE_TIMERS = new WeakMap();
-  const PENDING_QUEUE = [];
-  let isDraining = false;
+  let inFlightCount = 0;
+  let uploadedInBurst = 0;
+  let autoSendTimer = null;
   let scanTimer = null;
   let initialScanDone = false;
 
@@ -71,7 +72,15 @@
     if (headerIdx === -1) return null;
 
     const headerLine = lines[headerIdx].trim();
+    if (
+      headerLine.startsWith("local_tool_call::cmd_status") ||
+      headerLine.startsWith("local_tool_call::cmd_kill")
+    ) {
+      return null;
+    }
+
     const timeoutMatch = headerLine.match(/\btimeout=(\d+)\b/);
+    const background = /\bbackground=(true|1)\b/i.test(headerLine);
     const inlineCmdMatch = headerLine.match(/\bcommand="([^"]+)"/);
 
     let command = inlineCmdMatch ? inlineCmdMatch[1] : "";
@@ -92,11 +101,51 @@
       kind: "cmd",
       command,
       timeout_secs: timeoutMatch ? Number(timeoutMatch[1]) : undefined,
+      background,
+    };
+  }
+
+  function parseCmdStatusCall(raw) {
+    const text = raw.trim();
+    if (!text.startsWith("local_tool_call::cmd_status")) return null;
+    const idMatch = text.match(/\bid="([^"]+)"/);
+    return {
+      kind: "cmd_status",
+      id: idMatch ? idMatch[1] : undefined,
+    };
+  }
+
+  function parseCmdKillCall(raw) {
+    const text = raw.trim();
+    if (!text.startsWith("local_tool_call::cmd_kill")) return null;
+    const idMatch = text.match(/\bid="([^"]+)"/);
+    if (!idMatch) return null;
+    return {
+      kind: "cmd_kill",
+      id: idMatch[1],
+    };
+  }
+
+  function parseWaitCall(raw) {
+    const text = raw.trim();
+    if (!text.startsWith("local_tool_call::wait")) return null;
+    const secMatch = text.match(/\bseconds=(\d+)\b/);
+    const seconds = secMatch ? Math.max(1, Math.min(30, Number(secMatch[1]))) : 3;
+    return {
+      kind: "wait",
+      seconds,
     };
   }
 
   function parseToolCall(raw) {
-    return parseEditCall(raw) || parseCmdCall(raw) || parseViewCall(raw);
+    return (
+      parseEditCall(raw) ||
+      parseCmdStatusCall(raw) ||
+      parseCmdKillCall(raw) ||
+      parseWaitCall(raw) ||
+      parseCmdCall(raw) ||
+      parseViewCall(raw)
+    );
   }
 
   function sendBg(type, payload) {
@@ -130,17 +179,36 @@
       'button[data-testid="send-button"]',
       "button.send-button",
       'button[aria-label*="Send" i]',
+      'button[aria-label*="Submit" i]',
       'button[type="submit"]',
     ];
     for (const sel of selectors) {
       const btns = document.querySelectorAll(sel);
       for (const btn of btns) {
-        if (!btn.disabled && btn.offsetParent !== null) {
+        const ariaDisabled = btn.getAttribute("aria-disabled") === "true";
+        if (!btn.disabled && !ariaDisabled && btn.offsetParent !== null) {
           return btn;
         }
       }
     }
     return null;
+  }
+
+  function triggerEnterOnComposer() {
+    const composer = findComposer();
+    if (!composer) return;
+    composer.focus();
+    const evInit = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    composer.dispatchEvent(new KeyboardEvent("keydown", evInit));
+    composer.dispatchEvent(new KeyboardEvent("keypress", evInit));
+    composer.dispatchEvent(new KeyboardEvent("keyup", evInit));
   }
 
   function formatResult(call, res) {
@@ -161,7 +229,30 @@
       return `${header}\n${body}\n[/local_tool_result]\n`;
     }
 
-    const header = `[local_tool_result kind="cmd" command=${JSON.stringify(call.command)} exit_code=${res.exit_code ?? "?"} duration_ms=${res.duration_ms ?? "?"}]`;
+    if (call.kind === "cmd_status") {
+      const list = Array.isArray(res) ? res : [];
+      const header = `[local_tool_result kind="cmd_status" count=${list.length}]`;
+      const body =
+        list.length === 0
+          ? "no running or recent commands"
+          : JSON.stringify(list, null, 2);
+      return `${header}\n${body}\n[/local_tool_result]\n`;
+    }
+
+    if (call.kind === "cmd_kill") {
+      const header = `[local_tool_result kind="cmd_kill" id="${call.id}" ok=${Boolean(res?.ok)}]`;
+      const body = res?.ok ? "kill signal sent" : `ERROR: ${res?.error ?? "kill failed"}`;
+      return `${header}\n${body}\n[/local_tool_result]\n`;
+    }
+
+    if (call.kind === "wait") {
+      return `[local_tool_result kind="wait" seconds=${call.seconds}]\nwaited ${call.seconds}s\n[/local_tool_result]\n`;
+    }
+
+    const header = `[local_tool_result kind="cmd" id="${res.id ?? ""}" status="${res.status ?? ""}" command=${JSON.stringify(call.command)} exit_code=${res.exit_code ?? "?"} duration_ms=${res.duration_ms ?? "?"}]`;
+    if (res.status === "running") {
+      return `${header}\nrunning in background (check with local_tool_call::cmd_status id="${res.id}")\n[/local_tool_result]\n`;
+    }
     if (res.ok === false && !res.stdout && !res.stderr) {
       return `${header}\nERROR: ${res.error ?? "command failed"}\n[/local_tool_result]\n`;
     }
@@ -182,6 +273,9 @@
           .replace(/^_|_$/g, "")
           .slice(0, 24) || "cmd";
       return `tool_cmd_${slug}_${stamp}.txt`;
+    }
+    if (call.kind === "cmd_status" || call.kind === "cmd_kill" || call.kind === "wait") {
+      return `tool_${call.kind}_${stamp}.txt`;
     }
     const base = (call.path || "file").split(/[\\/]/).pop() || "file";
     const safe = base.replace(/[^a-z0-9._-]+/gi, "_");
@@ -271,9 +365,52 @@
     if (bar.textContent !== nextText) bar.textContent = nextText;
   }
 
-  async function executeCall(item) {
-    const { codeEl, call } = item;
-    const label = call.kind === "cmd" ? `cmd: ${call.command}` : `${call.kind}: ${call.path}`;
+  async function tryAutoSendWhenIdle() {
+    if (inFlightCount > 0 || uploadedInBurst === 0) return;
+    const modeRes = await sendBg("GET_MODE");
+    if (!modeRes || !modeRes.auto_send) {
+      uploadedInBurst = 0;
+      return;
+    }
+
+    uploadedInBurst = 0;
+    let sendBtn = null;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (attempt === 4) {
+        ensurePromptTextIfEmpty("tool results attached");
+      }
+      sendBtn = findSendButton();
+      if (sendBtn) break;
+    }
+
+    if (sendBtn) {
+      sendBtn.click();
+    } else {
+      console.warn("[browser-mcp] send button not ready, falling back to Enter key");
+      ensurePromptTextIfEmpty("tool results attached");
+      triggerEnterOnComposer();
+    }
+  }
+
+  function scheduleAutoSend() {
+    if (autoSendTimer) clearTimeout(autoSendTimer);
+    autoSendTimer = setTimeout(() => {
+      autoSendTimer = null;
+      tryAutoSendWhenIdle();
+    }, 350);
+  }
+
+  async function runCall(codeEl, call) {
+    inFlightCount++;
+    const label =
+      call.kind === "cmd"
+        ? `cmd: ${call.command}`
+        : call.kind === "wait"
+          ? `wait ${call.seconds}s`
+          : call.kind === "cmd_status" || call.kind === "cmd_kill"
+            ? `${call.kind}${call.id ? ` (${call.id})` : ""}`
+            : `${call.kind}: ${call.path}`;
 
     setStatus(
       codeEl,
@@ -281,87 +418,77 @@
       "running"
     );
 
-    const msgType =
-      call.kind === "edit" ? "EDIT_FILE" : call.kind === "cmd" ? "EXEC_CMD" : "READ_FILE";
-
-    const payload =
-      call.kind === "edit"
-        ? {
-            path: call.path,
-            origin: location.origin,
-            expected_sha256: call.expected_sha256,
-            start_line: call.start_line,
-            end_line: call.end_line,
-            replacement: call.replacement,
-          }
-        : call.kind === "cmd"
-          ? {
-              command: call.command,
-              origin: location.origin,
-              timeout_secs: call.timeout_secs,
-            }
-          : {
-              path: call.path,
-              origin: location.origin,
-              meta_only: call.meta_only,
-              start_line: call.start_line,
-              end_line: call.end_line,
-            };
-
-    const res = await sendBg(msgType, payload);
-    const filename = buildTxtFilename(call);
-    const resultText = formatResult(call, res);
-    const upload = await uploadTxtFile(filename, resultText);
-
-    if (!upload.ok) {
-      setStatus(codeEl, `${label} -> upload failed: ${upload.error}`, "error");
-      return false;
-    }
-
-    if (res?.ok === false) {
-      setStatus(codeEl, `${label} -> error attached (${filename})`, "error");
-    } else {
-      setStatus(codeEl, `${label} -> attached ${filename}`, "ok");
-    }
-    return true;
-  }
-
-  async function drainQueue() {
-    if (isDraining) return;
-    isDraining = true;
-    let uploadedCount = 0;
-
     try {
-      while (PENDING_QUEUE.length > 0) {
-        const next = PENDING_QUEUE.shift();
-        const uploaded = await executeCall(next);
-        if (uploaded) uploadedCount++;
+      let res;
+      if (call.kind === "wait") {
+        await new Promise((r) => setTimeout(r, call.seconds * 1000));
+        res = { ok: true, seconds: call.seconds };
+      } else {
+        const msgType =
+          call.kind === "edit"
+            ? "EDIT_FILE"
+            : call.kind === "cmd"
+              ? "EXEC_CMD"
+              : call.kind === "cmd_status"
+                ? "CMD_STATUS"
+                : call.kind === "cmd_kill"
+                  ? "CMD_KILL"
+                  : "READ_FILE";
+
+        const payload =
+          call.kind === "edit"
+            ? {
+                path: call.path,
+                origin: location.origin,
+                expected_sha256: call.expected_sha256,
+                start_line: call.start_line,
+                end_line: call.end_line,
+                replacement: call.replacement,
+              }
+            : call.kind === "cmd"
+              ? {
+                  command: call.command,
+                  origin: location.origin,
+                  timeout_secs: call.timeout_secs,
+                  background: call.background,
+                }
+              : call.kind === "cmd_status" || call.kind === "cmd_kill"
+                ? { id: call.id }
+                : {
+                    path: call.path,
+                    origin: location.origin,
+                    meta_only: call.meta_only,
+                    start_line: call.start_line,
+                    end_line: call.end_line,
+                  };
+
+        res = await sendBg(msgType, payload);
       }
 
-      if (uploadedCount > 0) {
-        const modeRes = await sendBg("GET_MODE");
-        if (modeRes && modeRes.auto_send) {
-          await new Promise((r) => setTimeout(r, 500));
-          ensurePromptTextIfEmpty("tool results attached");
-          await new Promise((r) => setTimeout(r, 200));
-          const sendBtn = findSendButton();
-          if (sendBtn) {
-            sendBtn.click();
-          } else {
-            console.warn("[browser-mcp] auto-send enabled but send button not found or disabled");
-          }
-        }
+      const filename = buildTxtFilename(call);
+      const resultText = formatResult(call, res);
+      const upload = await uploadTxtFile(filename, resultText);
+
+      if (!upload.ok) {
+        setStatus(codeEl, `${label} -> upload failed: ${upload.error}`, "error");
+        return;
+      }
+
+      uploadedInBurst++;
+      if (res?.ok === false) {
+        setStatus(codeEl, `${label} -> error attached (${filename})`, "error");
+      } else {
+        setStatus(codeEl, `${label} -> attached ${filename}`, "ok");
       }
     } finally {
-      isDraining = false;
-      if (PENDING_QUEUE.length > 0) {
-        drainQueue();
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      if (inFlightCount === 0) {
+        scheduleAutoSend();
       }
     }
   }
 
   function scheduleExecution(codeEl, raw, call) {
-    // guard against re-scheduling identical text while status updates mutate the dom
     if (SCHEDULED_TEXT.get(codeEl) === raw) return;
     SCHEDULED_TEXT.set(codeEl, raw);
 
@@ -381,8 +508,7 @@
       if (!latestCall) return;
 
       EXECUTED_TEXT.set(codeEl, latestRaw);
-      PENDING_QUEUE.push({ codeEl, call: latestCall });
-      drainQueue();
+      runCall(codeEl, latestCall);
     }, delay);
 
     DEBOUNCE_TIMERS.set(codeEl, timer);
@@ -399,7 +525,6 @@
       const call = parseToolCall(raw);
       if (!call) continue;
 
-      // skip historical blocks already present when the tab first loads
       if (!initialScanDone) {
         EXECUTED_TEXT.set(codeEl, raw);
         setStatus(codeEl, `historical ${call.kind} (skipped on load)`, "idle");
@@ -419,7 +544,6 @@
     }, 250);
   }
 
-  // throttle dom scans and ignore our own status-line mutations
   const observer = new MutationObserver((mutations) => {
     for (const m of mutations) {
       if (m.target instanceof Element && m.target.closest(".bmcp-status-line")) {
@@ -435,6 +559,5 @@
     subtree: true,
   });
 
-  // mark existing history after initial render settles
   setTimeout(scan, 800);
 })();
