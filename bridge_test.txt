@@ -1,2 +1,3 @@
 hello from claude via browser-mcp (edited)
 second line added by edit
+third line appended by edit test

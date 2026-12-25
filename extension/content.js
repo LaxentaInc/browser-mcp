@@ -275,6 +275,8 @@
       'button[aria-label*="Send" i]',
       'button[aria-label*="Submit" i]',
       'button[type="submit"]',
+      '[role="button"][aria-label*="Send" i]',
+      '.ds-icon-button[role="button"]',
     ];
     for (const sel of selectors) {
       const btns = document.querySelectorAll(sel);
@@ -528,8 +530,8 @@
   }
 
   function readBlockText(el) {
-    // codemirror renders each line as a div.cm-line, so innerText preserves newlines where textContent collapses them
-    if (el.classList.contains("cm-content")) {
+    // codemirror and bare <pre> blocks often wrap lines in divs/spans, so innerText preserves newlines
+    if (el.classList.contains("cm-content") || el.tagName === "PRE") {
       return el.innerText || el.textContent || "";
     }
     return el.textContent || "";
@@ -573,14 +575,29 @@
     if (inFlightCount > 0) return;
 
     ensurePromptTextIfEmpty("tool results attached");
-    triggerEnterOnComposer();
 
-    // if the site still hasn't cleared the composer (e.g. Enter didn't submit), fall back to clicking Send
-    const cleared = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
-    if (!cleared && inFlightCount === 0) {
+    // retry Enter + Send click up to 4 times if the message stays unsent in the composer
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (inFlightCount > 0) return;
+
+      triggerEnterOnComposer();
+      const clearedAfterEnter = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
+      if (clearedAfterEnter) {
+        uploadedInBurst = 0;
+        return;
+      }
+
+      if (inFlightCount > 0) return;
       const btn = findSendButton();
       if (btn) btn.click();
+
+      const clearedAfterClick = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
+      if (clearedAfterClick) {
+        uploadedInBurst = 0;
+        return;
+      }
     }
+
     uploadedInBurst = 0;
   }
 
@@ -722,11 +739,12 @@
     const withinHydrationWindow = Date.now() - routeLoadedAt < 4500;
     const generating = isAiGeneratingNow();
 
-    const blocks = document.querySelectorAll("pre code, .cm-content, code");
+    const blocks = document.querySelectorAll("pre code, .cm-content, pre, code");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
-      // avoid double-visiting a <code> inside <pre> or .cm-content
-      if (codeEl.tagName === "CODE" && codeEl.parentElement?.closest(".cm-content")) continue;
+      // avoid double-visiting a <code> or <pre> that wraps an inner target we already visit
+      if (codeEl.tagName === "PRE" && codeEl.querySelector("code, .cm-content")) continue;
+      if (codeEl.tagName === "CODE" && codeEl.parentElement?.closest(".cm-content, pre")) continue;
       const raw = readBlockText(codeEl);
       if (!raw.includes("local_tool_call::")) continue;
       if (EXECUTED_TEXT.get(codeEl) === raw) continue;
