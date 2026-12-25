@@ -1,8 +1,10 @@
 mod connector;
-mod parser;
 mod tools;
 
-use connector::{spawn_connector, BridgeState, PendingApprovalEvent};
+use connector::{
+    current_mode_payload, spawn_connector, ApprovalDecision, BridgeModePayload, BridgeState,
+    PendingApprovalEvent,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -13,134 +15,263 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex};
+use tools::{load_allowed_cmds, save_allowed_cmds};
 
-pub struct PendingApprovals(pub Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>);
+pub struct PendingApprovals(pub Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>);
 
 pub struct BridgeControls(pub BridgeState);
 
+/// resolves a pending approval item from the tauri ui with scope ("once" | "session" | "forever" | "deny")
 #[tauri::command]
-async fn resolve_read_approval(
+#[tracing::instrument(level = "info", skip(state))]
+async fn resolve_approval(
     state: State<'_, PendingApprovals>,
     id: String,
     approved: bool,
+    scope: Option<String>,
 ) -> Result<(), String> {
+    let resolved_scope = scope.unwrap_or_else(|| {
+        if approved {
+            "once".into()
+        } else {
+            "deny".into()
+        }
+    });
     if let Some(tx) = state.0.lock().await.remove(&id) {
-        let _ = tx.send(approved);
+        if tx
+            .send(ApprovalDecision {
+                approved,
+                scope: resolved_scope,
+            })
+            .is_err()
+        {
+            tracing::warn!(id = %id, "approval receiver already dropped");
+        }
+    } else {
+        tracing::warn!(id = %id, "attempted to resolve unknown or already-resolved approval id");
     }
     Ok(())
 }
 
 #[tauri::command]
+#[tracing::instrument(level = "info", skip(controls))]
 async fn set_auto_read_dirs(
     controls: State<'_, BridgeControls>,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<BridgeModePayload, String> {
     controls
         .0
         .auto_read_in_approved_dirs
         .store(enabled, Ordering::Relaxed);
-    Ok(())
+    let payload = current_mode_payload(&controls.0).await;
+    if let Err(e) = controls.0.app.emit("bridge-mode-updated", payload.clone()) {
+        tracing::error!(error = %e, "failed emitting bridge-mode-updated");
+    }
+    Ok(payload)
 }
 
 #[tauri::command]
-async fn clear_session_dirs(
-    controls: State<'_, BridgeControls>,
-) -> Result<Vec<String>, String> {
+#[tracing::instrument(level = "info", skip(controls))]
+async fn clear_session_dirs(controls: State<'_, BridgeControls>) -> Result<Vec<String>, String> {
     controls.0.approved_dirs.lock().await.clear();
-    let _ = controls
+    if let Err(e) = controls
         .0
         .app
-        .emit("session-dirs-updated", Vec::<String>::new());
+        .emit("session-dirs-updated", Vec::<String>::new())
+    {
+        tracing::error!(error = %e, "failed emitting session-dirs-updated");
+    }
     Ok(Vec::new())
 }
 
 #[tauri::command]
-async fn get_bridge_mode(
-    controls: State<'_, BridgeControls>,
-) -> Result<connector::BridgeModePayload, String> {
-    let fast = controls.0.auto_approve_edits.load(Ordering::Relaxed);
-    let auto_send = controls.0.auto_send_in_fast_mode.load(Ordering::Relaxed) && fast;
-    Ok(connector::BridgeModePayload {
-        mode: if fast { "fast".into() } else { "safe".into() },
-        auto_read_dirs: controls.0.auto_read_in_approved_dirs.load(Ordering::Relaxed),
-        auto_approve_edits: fast,
-        auto_send,
-    })
+#[tracing::instrument(level = "info", skip(controls))]
+async fn clear_session_cmds(controls: State<'_, BridgeControls>) -> Result<Vec<String>, String> {
+    controls.0.session_cmds.lock().await.clear();
+    if let Err(e) = controls
+        .0
+        .app
+        .emit("session-cmds-updated", Vec::<String>::new())
+    {
+        tracing::error!(error = %e, "failed emitting session-cmds-updated");
+    }
+    Ok(Vec::new())
 }
 
 #[tauri::command]
+#[tracing::instrument(level = "info", skip(controls))]
+async fn remove_forever_cmd(
+    controls: State<'_, BridgeControls>,
+    command: String,
+) -> Result<Vec<String>, String> {
+    let mut guard = controls.0.forever_cmds.lock().await;
+    guard.remove(&command);
+    save_allowed_cmds(&controls.0.forever_cmds_path, &guard)?;
+    let mut list: Vec<String> = guard.iter().cloned().collect();
+    list.sort();
+    if let Err(e) = controls.0.app.emit("forever-cmds-updated", list.clone()) {
+        tracing::error!(error = %e, "failed emitting forever-cmds-updated");
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn get_allowed_cmds(
+    controls: State<'_, BridgeControls>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut session: Vec<String> = controls.0.session_cmds.lock().await.iter().cloned().collect();
+    session.sort();
+    let mut forever: Vec<String> = controls.0.forever_cmds.lock().await.iter().cloned().collect();
+    forever.sort();
+    Ok((session, forever))
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn get_bridge_mode(controls: State<'_, BridgeControls>) -> Result<BridgeModePayload, String> {
+    Ok(current_mode_payload(&controls.0).await)
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "info", skip(controls))]
 async fn set_bridge_mode(
     controls: State<'_, BridgeControls>,
-    mode: String,
-) -> Result<connector::BridgeModePayload, String> {
-    let is_fast = mode == "fast";
-    controls
-        .0
-        .auto_approve_edits
-        .store(is_fast, Ordering::Relaxed);
-    controls
-        .0
-        .auto_send_in_fast_mode
-        .store(is_fast, Ordering::Relaxed);
+    mode: Option<String>,
+    auto_send: Option<bool>,
+    auto_accept_cmds: Option<bool>,
+) -> Result<BridgeModePayload, String> {
+    if let Some(m) = mode {
+        let is_fast = m == "fast";
+        controls
+            .0
+            .auto_approve_edits
+            .store(is_fast, Ordering::Relaxed);
+    }
+    if let Some(send) = auto_send {
+        controls
+            .0
+            .auto_send_in_fast_mode
+            .store(send, Ordering::Relaxed);
+    }
+    if let Some(cmds) = auto_accept_cmds {
+        controls.0.auto_accept_cmds.store(cmds, Ordering::Relaxed);
+    }
 
-    let payload = connector::BridgeModePayload {
-        mode: if is_fast { "fast".into() } else { "safe".into() },
-        auto_read_dirs: controls.0.auto_read_in_approved_dirs.load(Ordering::Relaxed),
-        auto_approve_edits: is_fast,
-        auto_send: is_fast,
-    };
-    let _ = controls.0.app.emit("bridge-mode-updated", payload.clone());
+    let payload = current_mode_payload(&controls.0).await;
+    if let Err(e) = controls.0.app.emit("bridge-mode-updated", payload.clone()) {
+        tracing::error!(error = %e, "failed emitting bridge-mode-updated");
+    }
     Ok(payload)
 }
+
+#[tauri::command]
+#[tracing::instrument(level = "info", skip(controls))]
+async fn set_workspace_root(
+    controls: State<'_, BridgeControls>,
+    path: String,
+) -> Result<BridgeModePayload, String> {
+    let candidate = PathBuf::from(path.trim());
+    let canon = candidate.canonicalize().map_err(|e| {
+        let msg = format!("invalid workspace root {}: {e}", candidate.display());
+        tracing::warn!("{msg}");
+        msg
+    })?;
+    if !canon.is_dir() {
+        return Err(format!("not a directory: {}", canon.display()));
+    }
+    *controls.0.root.lock().await = canon;
+    let payload = current_mode_payload(&controls.0).await;
+    if let Err(e) = controls.0.app.emit("bridge-mode-updated", payload.clone()) {
+        tracing::error!(error = %e, "failed emitting bridge-mode-updated");
+    }
+    Ok(payload)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "browser_mcp_lib=info,tower_http=warn".into()),
+        )
+        .try_init();
+
+    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let approved_dirs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let session_cmds: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    // default to fast + auto-send for reads/edits, while keeping commands gated unless toggled on
     let auto_read_in_approved_dirs = Arc::new(AtomicBool::new(true));
-let auto_approve_edits = Arc::new(AtomicBool::new(false));
-let auto_send_in_fast_mode = Arc::new(AtomicBool::new(false));
+    let auto_approve_edits = Arc::new(AtomicBool::new(true));
+    let auto_send_in_fast_mode = Arc::new(AtomicBool::new(true));
+    let auto_accept_cmds = Arc::new(AtomicBool::new(false));
     let pending_for_cmd = pending.clone();
 
     tauri::Builder::default()
         .manage(PendingApprovals(pending_for_cmd))
         .setup(move |app| {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            let default_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
 
-        let state = BridgeState {
-    app: app.handle().clone(),
-    root: root.clone(),
-    pending,
-    approved_dirs,
-    auto_read_in_approved_dirs,
-    auto_approve_edits,
-    auto_send_in_fast_mode,
-};
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "app_data_dir unavailable, falling back to repo root");
+                    default_root.clone()
+                });
+            let forever_cmds_path = data_dir.join("allowed_cmds.json");
+            let initial_forever = load_allowed_cmds(&forever_cmds_path).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "failed loading persisted allowed_cmds, starting empty");
+                HashSet::new()
+            });
+
+            let state = BridgeState {
+                app: app.handle().clone(),
+                root: Arc::new(Mutex::new(default_root.clone())),
+                pending,
+                approved_dirs,
+                session_cmds,
+                forever_cmds: Arc::new(Mutex::new(initial_forever)),
+                forever_cmds_path,
+                auto_read_in_approved_dirs,
+                auto_approve_edits,
+                auto_send_in_fast_mode,
+                auto_accept_cmds,
+            };
             app.manage(BridgeControls(state.clone()));
 
-            let _ = app.emit(
+            if let Err(e) = app.emit(
                 "connector-ready",
                 PendingApprovalEvent {
                     id: "init".into(),
-                    path: root.to_string_lossy().into_owned(),
+                    path: default_root.to_string_lossy().into_owned(),
                     origin: "local".into(),
                     kind: "meta".into(),
                     dir: ".".into(),
+                    command: None,
                 },
-            );
+            ) {
+                tracing::error!(error = %e, "failed emitting connector-ready");
+            }
 
             spawn_connector(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            resolve_read_approval,
+            resolve_approval,
             set_auto_read_dirs,
             clear_session_dirs,
+            clear_session_cmds,
+            remove_forever_cmd,
+            get_allowed_cmds,
             get_bridge_mode,
-            set_bridge_mode
+            set_bridge_mode,
+            set_workspace_root
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -27,6 +27,8 @@ tokio = { version = "1.55.0", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 sha2 = "0.11.3"
 hex = "0.4.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -1,3 +1,7 @@
+use crate::tools::{
+    build_edit_diff, relative_dir_key, resolve_jailed_path, run_shell_command, save_allowed_cmds,
+    sha256_hex, EditDiffEvent,
+};
 use axum::{
     extract::State,
     http::{Method, StatusCode},
@@ -5,11 +9,10 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::{Component, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -25,15 +28,27 @@ const ALLOWED_ORIGINS: [&str; 3] = [
     "https://chat.mistral.ai",
 ];
 
+/// decision returned from tauri ui when a gated read, edit, or command is resolved
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub scope: String, // "once" | "session" | "forever" | "deny"
+}
+
+/// shared bridge state accessed by both axum http handlers and tauri ipc commands in lib.rs
 #[derive(Clone)]
 pub struct BridgeState {
     pub app: AppHandle,
-    pub root: PathBuf,
-    pub pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub root: Arc<Mutex<PathBuf>>,
+    pub pending: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub approved_dirs: Arc<Mutex<HashSet<String>>>,
+    pub session_cmds: Arc<Mutex<HashSet<String>>>,
+    pub forever_cmds: Arc<Mutex<HashSet<String>>>,
+    pub forever_cmds_path: PathBuf,
     pub auto_read_in_approved_dirs: Arc<AtomicBool>,
     pub auto_approve_edits: Arc<AtomicBool>,
     pub auto_send_in_fast_mode: Arc<AtomicBool>,
+    pub auto_accept_cmds: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -77,13 +92,54 @@ pub struct EditResponse {
     pub error: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct CmdRequest {
+    pub command: String,
+    pub origin: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct CmdResponse {
+    pub ok: bool,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 #[derive(Serialize, Clone)]
 pub struct PendingApprovalEvent {
     pub id: String,
     pub path: String,
     pub origin: String,
-    pub kind: String, // "read" | "edit"
+    pub kind: String, // "read" | "edit" | "cmd"
     pub dir: String,
+    pub command: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct CmdOutputEvent {
+    pub id: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub scope: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct BridgeActivityEvent {
+    pub id: String,
+    pub kind: String, // "read" | "edit" | "cmd"
+    pub target: String,
+    pub status: String, // "ok" | "denied" | "error"
+    pub detail: String,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -92,13 +148,58 @@ pub struct BridgeModePayload {
     pub auto_read_dirs: bool,
     pub auto_approve_edits: bool,
     pub auto_send: bool,
+    pub auto_accept_cmds: bool,
+    pub root: String,
 }
 
 #[derive(Deserialize)]
 pub struct SetModeRequest {
-    pub mode: String, // "safe" | "fast"
+    pub mode: Option<String>,
+    pub auto_send: Option<bool>,
+    pub auto_accept_cmds: Option<bool>,
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_id() -> String {
+    format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+/// helper to emit tauri events without silently discarding ipc failures
+fn emit_loud<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    if let Err(e) = app.emit(event, payload) {
+        tracing::error!(event, error = %e, "failed to emit tauri event");
+    }
+}
+
+/// builds current bridge mode snapshot shared with both tauri frontend and browser extension
+pub async fn current_mode_payload(state: &BridgeState) -> BridgeModePayload {
+    let fast = state.auto_approve_edits.load(Ordering::Relaxed);
+    let auto_send = state.auto_send_in_fast_mode.load(Ordering::Relaxed);
+    let auto_accept_cmds = state.auto_accept_cmds.load(Ordering::Relaxed);
+    let root = state.root.lock().await.to_string_lossy().into_owned();
+    BridgeModePayload {
+        mode: if fast { "fast".into() } else { "safe".into() },
+        auto_read_dirs: state.auto_read_in_approved_dirs.load(Ordering::Relaxed),
+        auto_approve_edits: fast,
+        auto_send,
+        auto_accept_cmds,
+        root,
+    }
+}
+
+/// spawns the localhost axum bridge server on 127.0.0.1:49300 inside tauri's async runtime
 pub fn spawn_connector(state: BridgeState) {
     tauri::async_runtime::spawn(async move {
         let cors = CorsLayer::new()
@@ -116,97 +217,57 @@ pub fn spawn_connector(state: BridgeState) {
             .route("/mode", get(get_mode).post(set_mode_http))
             .route("/read", post(read_file))
             .route("/edit", post(edit_file))
+            .route("/cmd", post(exec_cmd))
             .layer(cors)
             .with_state(state);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], 49300));
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .expect("failed to bind 127.0.0.1:49300");
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(%addr, error = %e, "failed to bind bridge listener");
+                panic!("failed to bind {addr}: {e}");
+            }
+        };
 
-        println!("[bridge] listening on http://{addr}");
-        axum::serve(listener, router)
-            .await
-            .expect("connector server exited");
+        tracing::info!(%addr, "bridge listening");
+        if let Err(e) = axum::serve(listener, router).await {
+            tracing::error!(error = %e, "connector server exited unexpectedly");
+        }
     });
 }
 
+#[tracing::instrument(level = "debug")]
 async fn health() -> &'static str {
     "ok"
 }
 
-fn current_mode_payload(state: &BridgeState) -> BridgeModePayload {
-    let fast = state.auto_approve_edits.load(Ordering::Relaxed);
-    let auto_send = state.auto_send_in_fast_mode.load(Ordering::Relaxed) && fast;
-    BridgeModePayload {
-        mode: if fast { "fast".into() } else { "safe".into() },
-        auto_read_dirs: state.auto_read_in_approved_dirs.load(Ordering::Relaxed),
-        auto_approve_edits: fast,
-        auto_send,
-    }
-}
-
+#[tracing::instrument(level = "debug", skip(state))]
 async fn get_mode(State(state): State<BridgeState>) -> Json<BridgeModePayload> {
-    Json(current_mode_payload(&state))
+    Json(current_mode_payload(&state).await)
 }
 
+#[tracing::instrument(level = "info", skip(state, req))]
 async fn set_mode_http(
     State(state): State<BridgeState>,
     Json(req): Json<SetModeRequest>,
 ) -> Json<BridgeModePayload> {
-    let is_fast = req.mode == "fast";
-    state.auto_approve_edits.store(is_fast, Ordering::Relaxed);
-    state
-        .auto_send_in_fast_mode
-        .store(is_fast, Ordering::Relaxed);
+    if let Some(m) = req.mode {
+        let is_fast = m == "fast";
+        state.auto_approve_edits.store(is_fast, Ordering::Relaxed);
+    }
+    if let Some(auto_send) = req.auto_send {
+        state
+            .auto_send_in_fast_mode
+            .store(auto_send, Ordering::Relaxed);
+    }
+    if let Some(auto_cmds) = req.auto_accept_cmds {
+        state.auto_accept_cmds.store(auto_cmds, Ordering::Relaxed);
+    }
 
-    let payload = current_mode_payload(&state);
-    let _ = state.app.emit("bridge-mode-updated", payload.clone());
+    let payload = current_mode_payload(&state).await;
+    emit_loud(&state.app, "bridge-mode-updated", payload.clone());
     Json(payload)
-}
-
-fn resolve_jailed_path(root: &PathBuf, rel: &str) -> Result<PathBuf, String> {
-    let root_canon = root.canonicalize().map_err(|e| format!("bad root: {e}"))?;
-    let rel_path = PathBuf::from(rel);
-
-    if rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err("path escape rejected".into());
-    }
-
-    let full = root_canon.join(rel_path);
-    let canon = full.canonicalize().map_err(|e| format!("stat failed: {e}"))?;
-
-    if !canon.starts_with(&root_canon) {
-        return Err("outside repo root".into());
-    }
-    Ok(canon)
-}
-
-fn relative_dir_key(root: &PathBuf, canon_file: &PathBuf) -> String {
-    let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
-    let parent = canon_file.parent().unwrap_or(&root_canon);
-    parent
-        .strip_prefix(&root_canon)
-        .ok()
-        .map(|p| {
-            let s = p.to_string_lossy().replace('\\', "/");
-            if s.is_empty() {
-                ".".into()
-            } else {
-                s
-            }
-        })
-        .unwrap_or_else(|| ".".into())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
 }
 
 fn err_read_response(path: String, meta_only: bool, error: String) -> ReadResponse {
@@ -223,25 +284,21 @@ fn err_read_response(path: String, meta_only: bool, error: String) -> ReadRespon
     }
 }
 
+#[tracing::instrument(level = "info", skip(state), fields(kind = %kind, dir = %dir))]
 async fn request_approval(
     state: &BridgeState,
     label_path: String,
     origin: Option<String>,
     kind: &str,
     dir: String,
-) -> bool {
-    let id = format!(
-        "{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-
-    let (tx, rx) = oneshot::channel::<bool>();
+    command: Option<String>,
+) -> ApprovalDecision {
+    let id = new_id();
+    let (tx, rx) = oneshot::channel::<ApprovalDecision>();
     state.pending.lock().await.insert(id.clone(), tx);
 
-    let _ = state.app.emit(
+    emit_loud(
+        &state.app,
         "read-approval-request",
         PendingApprovalEvent {
             id: id.clone(),
@@ -249,46 +306,85 @@ async fn request_approval(
             origin: origin.unwrap_or_else(|| "unknown".into()),
             kind: kind.into(),
             dir: dir.clone(),
+            command,
         },
     );
 
-    let approved = rx.await.unwrap_or(false);
-    println!("[bridge] id={id} kind={kind} dir={dir} approved={approved}");
+    let decision = match rx.await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(id = %id, error = %e, "approval channel dropped before decision");
+            ApprovalDecision {
+                approved: false,
+                scope: "deny".into(),
+            }
+        }
+    };
 
-    if approved && kind == "read" {
-        state.approved_dirs.lock().await.insert(dir.clone());
-        let _ = state.app.emit("session-dirs-updated", {
-            let mut v: Vec<String> = state.approved_dirs.lock().await.iter().cloned().collect();
-            v.sort();
-            v
-        });
+    tracing::info!(id = %id, kind, approved = decision.approved, scope = %decision.scope, "approval resolved");
+
+    if decision.approved && kind == "read" {
+        state.approved_dirs.lock().await.insert(dir);
+        let mut v: Vec<String> = state.approved_dirs.lock().await.iter().cloned().collect();
+        v.sort();
+        emit_loud(&state.app, "session-dirs-updated", v);
     }
 
-    approved
+    decision
 }
 
+#[tracing::instrument(level = "info", skip(state, req), fields(path = %req.path))]
 async fn read_file(
     State(state): State<BridgeState>,
     Json(req): Json<ReadRequest>,
 ) -> (StatusCode, Json<ReadResponse>) {
+    let id = new_id();
     let meta_only = req.meta_only.unwrap_or(false);
-    let canon = match resolve_jailed_path(&state.root, &req.path) {
+    let root = state.root.lock().await.clone();
+
+    let canon = match resolve_jailed_path(&root, &req.path) {
         Ok(p) => p,
         Err(e) => {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "read".into(),
+                    target: req.path.clone(),
+                    status: "error".into(),
+                    detail: e.clone(),
+                    timestamp_ms: now_ms(),
+                },
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(err_read_response(req.path, meta_only, e)),
-            )
+            );
         }
     };
 
-    let dir_key = relative_dir_key(&state.root, &canon);
-    let auto_ok = state.auto_read_in_approved_dirs.load(Ordering::Relaxed)
+    let dir_key = relative_dir_key(&root, &canon);
+    let fast_mode = state.auto_approve_edits.load(Ordering::Relaxed);
+    let auto_dir = state.auto_read_in_approved_dirs.load(Ordering::Relaxed)
         && state.approved_dirs.lock().await.contains(&dir_key);
 
-    if !auto_ok {
-        let approved = request_approval(&state, req.path.clone(), req.origin, "read", dir_key).await;
-        if !approved {
+    if !fast_mode && !auto_dir {
+        let decision =
+            request_approval(&state, req.path.clone(), req.origin, "read", dir_key, None).await;
+        if !decision.approved {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "read".into(),
+                    target: req.path.clone(),
+                    status: "denied".into(),
+                    detail: "denied in Tauri UI".into(),
+                    timestamp_ms: now_ms(),
+                },
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(err_read_response(
@@ -326,6 +422,24 @@ async fn read_file(
                 (Some(numbered), Some(start), Some(end))
             };
 
+            let detail = match (out_start, out_end) {
+                (Some(s), Some(e)) => format!("L{s}..{e} ({total_lines} total)"),
+                _ => format!("meta ({total_lines} lines)"),
+            };
+
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "read".into(),
+                    target: req.path.clone(),
+                    status: "ok".into(),
+                    detail,
+                    timestamp_ms: now_ms(),
+                },
+            );
+
             (
                 StatusCode::OK,
                 Json(ReadResponse {
@@ -341,20 +455,52 @@ async fn read_file(
                 }),
             )
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(err_read_response(req.path, meta_only, e.to_string())),
-        ),
+        Err(e) => {
+            let msg = format!("read failed for {}: {e}", canon.display());
+            tracing::error!("{msg}");
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "read".into(),
+                    target: req.path.clone(),
+                    status: "error".into(),
+                    detail: msg.clone(),
+                    timestamp_ms: now_ms(),
+                },
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(err_read_response(req.path, meta_only, msg)),
+            )
+        }
     }
 }
 
+#[tracing::instrument(level = "info", skip(state, req), fields(path = %req.path, start = req.start_line, end = req.end_line))]
 async fn edit_file(
     State(state): State<BridgeState>,
     Json(req): Json<EditRequest>,
 ) -> (StatusCode, Json<EditResponse>) {
-    let canon = match resolve_jailed_path(&state.root, &req.path) {
+    let id = new_id();
+    let root = state.root.lock().await.clone();
+
+    let canon = match resolve_jailed_path(&root, &req.path) {
         Ok(p) => p,
         Err(e) => {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "edit".into(),
+                    target: req.path.clone(),
+                    status: "error".into(),
+                    detail: e.clone(),
+                    timestamp_ms: now_ms(),
+                },
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(EditResponse {
@@ -364,15 +510,28 @@ async fn edit_file(
                     total_lines: None,
                     error: Some(e),
                 }),
-            )
+            );
         }
     };
 
-    let dir_key = relative_dir_key(&state.root, &canon);
+    let dir_key = relative_dir_key(&root, &canon);
     let auto_edit = state.auto_approve_edits.load(Ordering::Relaxed);
     if !auto_edit {
         let label = format!("EDIT {} ({}..{})", req.path, req.start_line, req.end_line);
-        if !request_approval(&state, label, req.origin, "edit", dir_key).await {
+        let decision = request_approval(&state, label, req.origin, "edit", dir_key, None).await;
+        if !decision.approved {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "edit".into(),
+                    target: req.path.clone(),
+                    status: "denied".into(),
+                    detail: "denied in Tauri UI".into(),
+                    timestamp_ms: now_ms(),
+                },
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(EditResponse {
@@ -389,6 +548,8 @@ async fn edit_file(
     let original = match std::fs::read_to_string(&canon) {
         Ok(s) => s,
         Err(e) => {
+            let msg = format!("failed reading {}: {e}", canon.display());
+            tracing::error!("{msg}");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(EditResponse {
@@ -396,14 +557,31 @@ async fn edit_file(
                     path: req.path,
                     new_sha256: None,
                     total_lines: None,
-                    error: Some(e.to_string()),
+                    error: Some(msg),
                 }),
-            )
+            );
         }
     };
 
     let current_hash = sha256_hex(original.as_bytes());
     if current_hash != req.expected_sha256 {
+        let msg = format!(
+            "sha256 mismatch (expected {}, current {}) - re-read file before editing",
+            req.expected_sha256, current_hash
+        );
+        tracing::warn!(path = %req.path, "{msg}");
+        emit_loud(
+            &state.app,
+            "bridge-activity",
+            BridgeActivityEvent {
+                id,
+                kind: "edit".into(),
+                target: req.path.clone(),
+                status: "error".into(),
+                detail: msg.clone(),
+                timestamp_ms: now_ms(),
+            },
+        );
         return (
             StatusCode::CONFLICT,
             Json(EditResponse {
@@ -411,7 +589,7 @@ async fn edit_file(
                 path: req.path,
                 new_sha256: Some(current_hash),
                 total_lines: None,
-                error: Some("sha256 mismatch — re-read file before editing".into()),
+                error: Some(msg),
             }),
         );
     }
@@ -421,6 +599,13 @@ async fn edit_file(
     let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
 
     if req.start_line == 0 || req.end_line < req.start_line || req.end_line > lines.len() {
+        let msg = format!(
+            "invalid line range {}..{} for file with {} lines",
+            req.start_line,
+            req.end_line,
+            lines.len()
+        );
+        tracing::warn!(path = %req.path, "{msg}");
         return (
             StatusCode::BAD_REQUEST,
             Json(EditResponse {
@@ -428,7 +613,7 @@ async fn edit_file(
                 path: req.path,
                 new_sha256: Some(current_hash),
                 total_lines: Some(lines.len()),
-                error: Some("invalid line range".into()),
+                error: Some(msg),
             }),
         );
     }
@@ -439,7 +624,8 @@ async fn edit_file(
         req.replacement.lines().map(|l| l.to_string()).collect()
     };
 
-    lines.splice((req.start_line - 1)..req.end_line, replacement_lines);
+    let old_lines_snapshot = lines.clone();
+    lines.splice((req.start_line - 1)..req.end_line, replacement_lines.clone());
 
     let joiner = if had_crlf { "\r\n" } else { "\n" };
     let mut updated = lines.join(joiner);
@@ -448,6 +634,8 @@ async fn edit_file(
     }
 
     if let Err(e) = std::fs::write(&canon, updated.as_bytes()) {
+        let msg = format!("failed writing {}: {e}", canon.display());
+        tracing::error!("{msg}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(EditResponse {
@@ -455,13 +643,45 @@ async fn edit_file(
                 path: req.path,
                 new_sha256: None,
                 total_lines: None,
-                error: Some(e.to_string()),
+                error: Some(msg),
             }),
         );
     }
 
     let new_hash = sha256_hex(updated.as_bytes());
     let total_lines = updated.lines().count();
+    let ts = now_ms();
+
+    let diff_event: EditDiffEvent = build_edit_diff(
+        id.clone(),
+        req.path.clone(),
+        req.start_line,
+        req.end_line,
+        current_hash,
+        new_hash.clone(),
+        &old_lines_snapshot,
+        &replacement_lines,
+        ts,
+    );
+
+    let detail = format!(
+        "L{}..{} (+{} -{})",
+        req.start_line, req.end_line, diff_event.added, diff_event.removed
+    );
+
+    emit_loud(&state.app, "edit-diff", diff_event);
+    emit_loud(
+        &state.app,
+        "bridge-activity",
+        BridgeActivityEvent {
+            id,
+            kind: "edit".into(),
+            target: req.path.clone(),
+            status: "ok".into(),
+            detail,
+            timestamp_ms: ts,
+        },
+    );
 
     (
         StatusCode::OK,
@@ -473,4 +693,171 @@ async fn edit_file(
             error: None,
         }),
     )
+}
+
+#[tracing::instrument(level = "info", skip(state, req), fields(command = %req.command))]
+async fn exec_cmd(
+    State(state): State<BridgeState>,
+    Json(req): Json<CmdRequest>,
+) -> (StatusCode, Json<CmdResponse>) {
+    let id = new_id();
+    let cmd_trimmed = req.command.trim().to_string();
+    if cmd_trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CmdResponse {
+                ok: false,
+                command: req.command,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                duration_ms: None,
+                error: Some("empty command rejected".into()),
+            }),
+        );
+    }
+
+    let auto_accept = state.auto_accept_cmds.load(Ordering::Relaxed);
+    let in_forever = state.forever_cmds.lock().await.contains(&cmd_trimmed);
+    let in_session = state.session_cmds.lock().await.contains(&cmd_trimmed);
+
+    let scope = if auto_accept {
+        "auto".to_string()
+    } else if in_forever {
+        "forever".to_string()
+    } else if in_session {
+        "session".to_string()
+    } else {
+        let decision = request_approval(
+            &state,
+            cmd_trimmed.clone(),
+            req.origin,
+            "cmd",
+            ".".into(),
+            Some(cmd_trimmed.clone()),
+        )
+        .await;
+
+        if !decision.approved {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "cmd".into(),
+                    target: cmd_trimmed.clone(),
+                    status: "denied".into(),
+                    detail: "denied in Tauri UI".into(),
+                    timestamp_ms: now_ms(),
+                },
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(CmdResponse {
+                    ok: false,
+                    command: cmd_trimmed,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    duration_ms: None,
+                    error: Some("command denied in Tauri UI".into()),
+                }),
+            );
+        }
+
+        if decision.scope == "session" {
+            state.session_cmds.lock().await.insert(cmd_trimmed.clone());
+            let mut list: Vec<String> = state.session_cmds.lock().await.iter().cloned().collect();
+            list.sort();
+            emit_loud(&state.app, "session-cmds-updated", list);
+        } else if decision.scope == "forever" {
+            let mut guard = state.forever_cmds.lock().await;
+            guard.insert(cmd_trimmed.clone());
+            if let Err(e) = save_allowed_cmds(&state.forever_cmds_path, &guard) {
+                tracing::error!(error = %e, "failed persisting forever_cmds");
+            }
+            let mut list: Vec<String> = guard.iter().cloned().collect();
+            list.sort();
+            emit_loud(&state.app, "forever-cmds-updated", list);
+        }
+
+        decision.scope
+    };
+
+    let root = state.root.lock().await.clone();
+    let timeout = req.timeout_secs.unwrap_or(60).clamp(1, 300);
+
+    match run_shell_command(&root, &cmd_trimmed, timeout).await {
+        Ok(out) => {
+            let ts = now_ms();
+            emit_loud(
+                &state.app,
+                "cmd-output",
+                CmdOutputEvent {
+                    id: id.clone(),
+                    command: cmd_trimmed.clone(),
+                    exit_code: out.exit_code,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                    duration_ms: out.duration_ms,
+                    scope: scope.clone(),
+                    timestamp_ms: ts,
+                },
+            );
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "cmd".into(),
+                    target: cmd_trimmed.clone(),
+                    status: if out.exit_code == 0 { "ok".into() } else { "error".into() },
+                    detail: format!("exit {} ({}ms, {scope})", out.exit_code, out.duration_ms),
+                    timestamp_ms: ts,
+                },
+            );
+            (
+                StatusCode::OK,
+                Json(CmdResponse {
+                    ok: out.exit_code == 0,
+                    command: cmd_trimmed,
+                    exit_code: Some(out.exit_code),
+                    stdout: Some(out.stdout),
+                    stderr: Some(out.stderr),
+                    duration_ms: Some(out.duration_ms),
+                    error: if out.exit_code == 0 {
+                        None
+                    } else {
+                        Some(format!("exited with code {}", out.exit_code))
+                    },
+                }),
+            )
+        }
+        Err(e) => {
+            emit_loud(
+                &state.app,
+                "bridge-activity",
+                BridgeActivityEvent {
+                    id,
+                    kind: "cmd".into(),
+                    target: cmd_trimmed.clone(),
+                    status: "error".into(),
+                    detail: e.clone(),
+                    timestamp_ms: now_ms(),
+                },
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(CmdResponse {
+                    ok: false,
+                    command: cmd_trimmed,
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    duration_ms: None,
+                    error: Some(e),
+                }),
+            )
+        }
+    }
 }
