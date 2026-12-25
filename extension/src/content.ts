@@ -562,6 +562,38 @@
     return total;
   }
 
+  async function attachActiveCmdsSummaryIfAny(): Promise<boolean> {
+    try {
+      const statusList = await sendBg("CMD_STATUS", undefined, 5000);
+      if (!Array.isArray(statusList)) return false;
+      const active = statusList.filter(
+        (c: { status?: string }) => c && c.status === "running"
+      );
+      if (active.length === 0) return false;
+
+      const lines = active.map(
+        (c: { id?: string; command?: string; elapsed_ms?: number; scope?: string }) =>
+          `- id="${c.id}" elapsed=${Math.round((c.elapsed_ms ?? 0) / 1000)}s scope=${c.scope ?? "?"} cmd=${JSON.stringify(c.command ?? "")}`
+      );
+      const body = [
+        `[active_background_commands count=${active.length}]`,
+        ...lines,
+        "",
+        "Use local_tool_call::cmd_status id=\"...\" to inspect or local_tool_call::cmd_kill id=\"...\" to stop.",
+        "[/active_background_commands]",
+        "",
+      ].join("\n");
+
+      const filename = `active_cmds_${Date.now().toString().slice(-5)}.txt`;
+      const up = await uploadTxtFile(filename, body);
+      console.info(`[browser-mcp] attached ${filename} (${active.length} active):`, up);
+      return up.ok;
+    } catch (err) {
+      console.warn("[browser-mcp] failed checking active cmds:", err);
+      return false;
+    }
+  }
+
   async function tryAutoSendWhenIdle(): Promise<void> {
     if (inFlightCount > 0 || uploadedInBurst === 0) return;
     const modeRes = await sendBg("GET_MODE");
@@ -570,7 +602,9 @@
       return;
     }
 
-    const bufferMs = calcAttachBufferMs(uploadedInBurst);
+    const attachedActive = await attachActiveCmdsSummaryIfAny();
+    const totalFiles = uploadedInBurst + (attachedActive ? 1 : 0);
+    const bufferMs = calcAttachBufferMs(totalFiles);
     await new Promise((r) => setTimeout(r, bufferMs));
     if (inFlightCount > 0) return;
 

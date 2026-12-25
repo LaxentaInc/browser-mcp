@@ -68,12 +68,12 @@ async fn kill_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) 
     }
 }
 
-/// executes a shell command inside the workspace root with timeout and external kill support
-#[tracing::instrument(level = "info", skip(root, kill_rx), fields(root = %root.display(), command = %command, timeout_secs))]
+/// executes a shell command inside the workspace root with optional timeout and external kill support
+#[tracing::instrument(level = "info", skip(root, kill_rx), fields(root = %root.display(), command = %command, ?timeout_secs))]
 pub async fn run_shell_command_cancellable(
     root: &Path,
     command: &str,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     mut kill_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<CmdExecOutput, String> {
     use std::process::Stdio;
@@ -124,8 +124,13 @@ pub async fn run_shell_command_cancellable(
         buf
     });
 
-    let sleep = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs));
-    tokio::pin!(sleep);
+    let sleep_fut = async {
+        match timeout_secs {
+            Some(secs) => tokio::time::sleep(std::time::Duration::from_secs(secs)).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(sleep_fut);
 
     let (status, killed) = tokio::select! {
         res = child.wait() => {
@@ -141,12 +146,13 @@ pub async fn run_shell_command_cancellable(
             kill_process_tree(pid, &mut child).await;
             (None, true)
         }
-        _ = &mut sleep => {
-            tracing::error!(command = %command, timeout_secs, ?pid, "command timed out");
+        _ = &mut sleep_fut => {
+            let secs = timeout_secs.unwrap_or(0);
+            tracing::error!(command = %command, timeout_secs = secs, ?pid, "command timed out");
             kill_process_tree(pid, &mut child).await;
             let _ = stdout_task.abort();
             let _ = stderr_task.abort();
-            return Err(format!("command timed out after {timeout_secs}s: {command}"));
+            return Err(format!("command timed out after {secs}s: {command}"));
         }
     };
 

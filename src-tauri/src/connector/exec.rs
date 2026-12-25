@@ -21,7 +21,7 @@ async fn run_tracked_cmd(
     root: PathBuf,
     cmd_trimmed: String,
     scope: String,
-    timeout: u64,
+    timeout: Option<u64>,
 ) -> (StatusCode, Json<CmdResponse>) {
     let started_at_ms = now_ms();
     let (kill_tx, kill_rx) = oneshot::channel::<()>();
@@ -369,9 +369,15 @@ pub async fn exec_cmd(
     };
 
     let root = state.root.lock().await.clone();
-    let timeout = req.timeout_secs.unwrap_or(60).clamp(1, 300);
+    let is_bg = req.background.unwrap_or(false);
+    // background commands run until killed unless an explicit non-zero timeout is requested
+    let timeout: Option<u64> = if is_bg {
+        req.timeout_secs.filter(|&t| t > 0).map(|t| t.clamp(1, 3600))
+    } else {
+        Some(req.timeout_secs.unwrap_or(60).clamp(1, 600))
+    };
 
-    if req.background.unwrap_or(false) {
+    if is_bg {
         let state_bg = state.clone();
         let id_bg = id.clone();
         let cmd_bg = cmd_trimmed.clone();

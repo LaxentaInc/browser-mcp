@@ -73,8 +73,8 @@ local_tool_call::cmd command="pnpm dev" background=true
 
 **Parameters:**
 - `command="..."` (optional if provided in the body): Command string to run.
-- `timeout=N` (optional, default `60`, max `300`): Timeout in seconds.
-- `background=true` (optional): Start in background and immediately return `{ id, status: "running" }`.
+- `timeout=N` (optional, default `60`, max `600` for foreground): Timeout in seconds.
+- `background=true` (optional): Start in background and immediately return `{ id, status: "running" }`. Background commands run indefinitely until they exit or are stopped with `cmd_kill` (or the Kill button in Tauri). Whenever any background commands are still running, an `active_cmds_*.txt` summary with their `id`s is automatically attached to tool replies.
 
 ---
 
