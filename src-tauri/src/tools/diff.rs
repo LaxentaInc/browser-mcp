@@ -1,7 +1,7 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// single line entry emitted inside an edit diff payload for the tauri diff viewer
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DiffLine {
     pub kind: String, // "ctx" | "del" | "add"
     pub old_line: Option<usize>,
@@ -10,7 +10,7 @@ pub struct DiffLine {
 }
 
 /// structured diff event emitted to the tauri frontend whenever connector::files::edit_file runs
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EditDiffEvent {
     pub id: String,
     pub path: String,

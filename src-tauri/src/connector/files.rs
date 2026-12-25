@@ -2,11 +2,19 @@ use super::{emit_loud, new_id, now_ms, request_approval, BridgeState};
 use super::types::{
     BridgeActivityEvent, EditRequest, EditResponse, ReadRequest, ReadResponse,
 };
+use crate::storage::append_jsonl_record;
 use crate::tools::{
     build_edit_diff, relative_dir_key, resolve_jailed_path, sha256_hex, EditDiffEvent,
 };
 use axum::{extract::State, http::StatusCode, Json};
-use std::sync::atomic::Ordering;
+use std::{path::Path, sync::atomic::Ordering};
+
+fn record_activity(state: &BridgeState, root: &Path, ev: BridgeActivityEvent) {
+    if let Err(e) = append_jsonl_record(&state.storage.activity_path(root), &ev) {
+        tracing::error!(error = %e, "failed appending activity.jsonl");
+    }
+    emit_loud(&state.app, "bridge-activity", ev);
+}
 
 fn err_read_response(path: String, meta_only: bool, error: String) -> ReadResponse {
     ReadResponse {
@@ -117,9 +125,9 @@ pub async fn read_file(
                 _ => format!("meta ({total_lines} lines)"),
             };
 
-            emit_loud(
-                &state.app,
-                "bridge-activity",
+            record_activity(
+                &state,
+                &root,
                 BridgeActivityEvent {
                     id,
                     kind: "read".into(),
@@ -360,10 +368,13 @@ pub async fn edit_file(
         req.start_line, req.end_line, diff_event.added, diff_event.removed
     );
 
+    if let Err(e) = append_jsonl_record(&state.storage.diffs_path(&root), &diff_event) {
+        tracing::error!(error = %e, "failed appending diffs.jsonl");
+    }
     emit_loud(&state.app, "edit-diff", diff_event);
-    emit_loud(
-        &state.app,
-        "bridge-activity",
+    record_activity(
+        &state,
+        &root,
         BridgeActivityEvent {
             id,
             kind: "edit".into(),

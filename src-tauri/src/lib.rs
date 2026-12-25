@@ -1,10 +1,12 @@
 mod connector;
+mod storage;
 mod tools;
 
 use connector::{
-    current_mode_payload, kill_cmd_by_id, spawn_connector, ApprovalDecision, BridgeModePayload,
-    BridgeState, CmdStatusSnapshot, PendingApprovalEvent,
+    current_mode_payload, kill_cmd_by_id, persist_current_settings, spawn_connector,
+    ApprovalDecision, BridgeModePayload, BridgeState, CmdStatusSnapshot, PendingApprovalEvent,
 };
+use storage::{load_settings, StorageManager, WorkspaceHistoryPayload};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -162,6 +164,7 @@ async fn set_bridge_mode(
     }
 
     let payload = current_mode_payload(&controls.0).await;
+    persist_current_settings(&controls.0).await;
     if let Err(e) = controls.0.app.emit("bridge-mode-updated", payload.clone()) {
         tracing::error!(error = %e, "failed emitting bridge-mode-updated");
     }
@@ -184,11 +187,21 @@ async fn set_workspace_root(
         return Err(format!("not a directory: {}", canon.display()));
     }
     *controls.0.root.lock().await = canon;
+    persist_current_settings(&controls.0).await;
     let payload = current_mode_payload(&controls.0).await;
     if let Err(e) = controls.0.app.emit("bridge-mode-updated", payload.clone()) {
         tracing::error!(error = %e, "failed emitting bridge-mode-updated");
     }
     Ok(payload)
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn get_workspace_history(
+    controls: State<'_, BridgeControls>,
+) -> Result<WorkspaceHistoryPayload, String> {
+    let root = controls.0.root.lock().await.clone();
+    Ok(controls.0.storage.load_workspace_history(&root))
 }
 
 #[tauri::command]
@@ -283,6 +296,24 @@ pub fn run() {
                     tracing::warn!(error = %e, "app_data_dir unavailable, falling back to repo root");
                     default_root.clone()
                 });
+            let storage = StorageManager::new(data_dir.clone());
+            let persisted = load_settings(&storage.settings_path()).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "failed loading settings.json, using defaults");
+                Default::default()
+            });
+
+            auto_read_in_approved_dirs.store(persisted.auto_read_dirs, Ordering::Relaxed);
+            auto_approve_edits.store(persisted.mode == "fast", Ordering::Relaxed);
+            auto_send_in_fast_mode.store(persisted.auto_send, Ordering::Relaxed);
+            auto_accept_cmds.store(persisted.auto_accept_cmds, Ordering::Relaxed);
+
+            let initial_root = persisted
+                .root
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| default_root.clone());
+
             let forever_cmds_path = data_dir.join("allowed_cmds.json");
             let initial_forever = load_allowed_cmds(&forever_cmds_path).unwrap_or_else(|e| {
                 tracing::error!(error = %e, "failed loading persisted allowed_cmds, starting empty");
@@ -291,7 +322,7 @@ pub fn run() {
 
             let state = BridgeState {
                 app: app.handle().clone(),
-                root: Arc::new(Mutex::new(default_root.clone())),
+                root: Arc::new(Mutex::new(initial_root.clone())),
                 pending,
                 approved_dirs,
                 session_cmds,
@@ -299,6 +330,7 @@ pub fn run() {
                 running_cmds: Arc::new(Mutex::new(HashMap::new())),
                 finished_cmds: Arc::new(Mutex::new(HashMap::new())),
                 forever_cmds_path,
+                storage,
                 auto_read_in_approved_dirs,
                 auto_approve_edits,
                 auto_send_in_fast_mode,
@@ -310,7 +342,7 @@ pub fn run() {
                 "connector-ready",
                 PendingApprovalEvent {
                     id: "init".into(),
-                    path: default_root.to_string_lossy().into_owned(),
+                    path: initial_root.to_string_lossy().into_owned(),
                     origin: "local".into(),
                     kind: "meta".into(),
                     dir: ".".into(),
@@ -336,7 +368,8 @@ pub fn run() {
             kill_running_cmd,
             get_running_cmds,
             list_workspace_dir,
-            read_workspace_file
+            read_workspace_file,
+            get_workspace_history
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -89,6 +89,13 @@ type WorkspaceFilePreview = {
   truncated: boolean;
 };
 
+type WorkspaceHistoryPayload = {
+  root: string;
+  diffs: EditDiffEvent[];
+  cmds: CmdOutputEvent[];
+  activity: BridgeActivityEvent[];
+};
+
 function hasTauriInternals(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -141,6 +148,7 @@ export function App() {
         setModeState(payload);
         setRootInput(payload.root);
         loadDir(".");
+        loadWorkspaceHistory();
       })
       .catch((err) => setIpcError(String(err)));
 
@@ -277,6 +285,17 @@ export function App() {
     }
   }
 
+  async function loadWorkspaceHistory() {
+    try {
+      const history = await invoke<WorkspaceHistoryPayload>("get_workspace_history");
+      setDiffs(history.diffs);
+      setCmdOutputs(history.cmds);
+      setActivity(history.activity);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  }
+
   async function applyRoot(overridePath?: string) {
     try {
       const target = (overridePath ?? rootInput).trim();
@@ -286,6 +305,7 @@ export function App() {
       setRootInput(payload.root);
       setOpenFile(null);
       await loadDir(".");
+      await loadWorkspaceHistory();
       setIpcError(null);
     } catch (err) {
       setIpcError(String(err));

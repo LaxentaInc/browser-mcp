@@ -3,6 +3,7 @@ use super::types::{
     BridgeActivityEvent, CmdKillRequest, CmdKillResponse, CmdOutputEvent, CmdRequest, CmdResponse,
     CmdStatusQuery, CmdStatusSnapshot, RunningCmdHandle,
 };
+use crate::storage::append_jsonl_record;
 use crate::tools::{run_shell_command_cancellable, save_allowed_cmds};
 use axum::{
     extract::{Query, State},
@@ -93,40 +94,41 @@ async fn run_tracked_cmd(
                 .insert(id.clone(), snap.clone());
             emit_loud(&state.app, "cmd-finished", snap);
 
-            emit_loud(
-                &state.app,
-                "cmd-output",
-                CmdOutputEvent {
-                    id: id.clone(),
-                    command: cmd_trimmed.clone(),
-                    exit_code: out.exit_code,
-                    stdout: out.stdout.clone(),
-                    stderr: out.stderr.clone(),
-                    duration_ms: out.duration_ms,
-                    scope: scope.clone(),
-                    timestamp_ms: ts,
+            let cmd_ev = CmdOutputEvent {
+                id: id.clone(),
+                command: cmd_trimmed.clone(),
+                exit_code: out.exit_code,
+                stdout: out.stdout.clone(),
+                stderr: out.stderr.clone(),
+                duration_ms: out.duration_ms,
+                scope: scope.clone(),
+                timestamp_ms: ts,
+            };
+            if let Err(e) = append_jsonl_record(&state.storage.cmds_path(&root), &cmd_ev) {
+                tracing::error!(error = %e, "failed appending cmds.jsonl");
+            }
+            emit_loud(&state.app, "cmd-output", cmd_ev);
+
+            let act_ev = BridgeActivityEvent {
+                id: id.clone(),
+                kind: "cmd".into(),
+                target: cmd_trimmed.clone(),
+                status: if !out.killed && out.exit_code == 0 {
+                    "ok".into()
+                } else {
+                    "error".into()
                 },
-            );
-            emit_loud(
-                &state.app,
-                "bridge-activity",
-                BridgeActivityEvent {
-                    id: id.clone(),
-                    kind: "cmd".into(),
-                    target: cmd_trimmed.clone(),
-                    status: if !out.killed && out.exit_code == 0 {
-                        "ok".into()
-                    } else {
-                        "error".into()
-                    },
-                    detail: if out.killed {
-                        format!("killed ({}ms, {scope})", out.duration_ms)
-                    } else {
-                        format!("exit {} ({}ms, {scope})", out.exit_code, out.duration_ms)
-                    },
-                    timestamp_ms: ts,
+                detail: if out.killed {
+                    format!("killed ({}ms, {scope})", out.duration_ms)
+                } else {
+                    format!("exit {} ({}ms, {scope})", out.exit_code, out.duration_ms)
                 },
-            );
+                timestamp_ms: ts,
+            };
+            if let Err(e) = append_jsonl_record(&state.storage.activity_path(&root), &act_ev) {
+                tracing::error!(error = %e, "failed appending activity.jsonl");
+            }
+            emit_loud(&state.app, "bridge-activity", act_ev);
 
             (
                 StatusCode::OK,

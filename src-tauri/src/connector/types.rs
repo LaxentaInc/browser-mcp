@@ -121,7 +121,7 @@ pub struct PendingApprovalEvent {
     pub command: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct CmdOutputEvent {
     pub id: String,
     pub command: String,
@@ -133,7 +133,7 @@ pub struct CmdOutputEvent {
     pub timestamp_ms: u64,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct BridgeActivityEvent {
     pub id: String,
     pub kind: String, // "read" | "edit" | "cmd"

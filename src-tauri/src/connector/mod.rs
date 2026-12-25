@@ -7,6 +7,7 @@ pub use types::{
     ApprovalDecision, BridgeModePayload, CmdStatusSnapshot, PendingApprovalEvent, RunningCmdHandle,
 };
 
+use crate::storage::{save_settings_atomic, PersistedSettings, StorageManager};
 use axum::{
     extract::State,
     http::Method,
@@ -47,6 +48,7 @@ pub struct BridgeState {
     pub running_cmds: Arc<Mutex<HashMap<String, RunningCmdHandle>>>,
     pub finished_cmds: Arc<Mutex<HashMap<String, CmdStatusSnapshot>>>,
     pub forever_cmds_path: PathBuf,
+    pub storage: StorageManager,
     pub auto_read_in_approved_dirs: Arc<AtomicBool>,
     pub auto_approve_edits: Arc<AtomicBool>,
     pub auto_send_in_fast_mode: Arc<AtomicBool>,
@@ -74,6 +76,21 @@ pub(crate) fn new_id() -> String {
 pub(crate) fn emit_loud<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
     if let Err(e) = app.emit(event, payload) {
         tracing::error!(event, error = %e, "failed to emit tauri event");
+    }
+}
+
+/// persists current mode flags and active workspace root atomically to settings.json
+pub async fn persist_current_settings(state: &BridgeState) {
+    let payload = current_mode_payload(state).await;
+    let settings = PersistedSettings {
+        root: Some(payload.root),
+        mode: payload.mode,
+        auto_read_dirs: payload.auto_read_dirs,
+        auto_send: payload.auto_send,
+        auto_accept_cmds: payload.auto_accept_cmds,
+    };
+    if let Err(e) = save_settings_atomic(&state.storage.settings_path(), &settings) {
+        tracing::error!(error = %e, "failed persisting bridge settings");
     }
 }
 
