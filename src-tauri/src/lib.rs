@@ -15,7 +15,10 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex};
-use tools::{load_allowed_cmds, save_allowed_cmds};
+use tools::{
+    list_workspace_entries, load_allowed_cmds, read_workspace_preview, save_allowed_cmds,
+    WorkspaceEntry, WorkspaceFilePreview,
+};
 
 pub struct PendingApprovals(pub Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>);
 
@@ -223,6 +226,26 @@ async fn get_running_cmds(
     Ok(list)
 }
 
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn list_workspace_dir(
+    controls: State<'_, BridgeControls>,
+    rel_dir: Option<String>,
+) -> Result<Vec<WorkspaceEntry>, String> {
+    let root = controls.0.root.lock().await.clone();
+    list_workspace_entries(&root, rel_dir.as_deref().unwrap_or("."))
+}
+
+#[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn read_workspace_file(
+    controls: State<'_, BridgeControls>,
+    rel_path: String,
+) -> Result<WorkspaceFilePreview, String> {
+    let root = controls.0.root.lock().await.clone();
+    read_workspace_preview(&root, &rel_path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -245,6 +268,7 @@ pub fn run() {
     let pending_for_cmd = pending.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(PendingApprovals(pending_for_cmd))
         .setup(move |app| {
             let default_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -310,7 +334,9 @@ pub fn run() {
             set_bridge_mode,
             set_workspace_root,
             kill_running_cmd,
-            get_running_cmds
+            get_running_cmds,
+            list_workspace_dir,
+            read_workspace_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

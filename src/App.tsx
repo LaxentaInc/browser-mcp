@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 type ApprovalReq = {
   id: string;
@@ -73,6 +74,21 @@ type BridgeModePayload = {
   root: string;
 };
 
+type WorkspaceEntry = {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+};
+
+type WorkspaceFilePreview = {
+  path: string;
+  sha256: string;
+  total_lines: number;
+  content: string;
+  truncated: boolean;
+};
+
 function hasTauriInternals(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -104,7 +120,10 @@ export function App() {
     root: "",
   });
   const [rootInput, setRootInput] = useState("");
-  const [activeTab, setActiveTab] = useState<"diffs" | "cmds" | "rules">("diffs");
+  const [activeTab, setActiveTab] = useState<"diffs" | "files" | "cmds" | "rules">("diffs");
+  const [currentDir, setCurrentDir] = useState(".");
+  const [dirEntries, setDirEntries] = useState<WorkspaceEntry[]>([]);
+  const [openFile, setOpenFile] = useState<WorkspaceFilePreview | null>(null);
   const [ipcError, setIpcError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -121,6 +140,7 @@ export function App() {
         if (cancelled) return;
         setModeState(payload);
         setRootInput(payload.root);
+        loadDir(".");
       })
       .catch((err) => setIpcError(String(err)));
 
@@ -237,12 +257,52 @@ export function App() {
     }
   }
 
-  async function applyRoot() {
+  async function loadDir(relDir: string) {
     try {
-      const payload = await invoke<BridgeModePayload>("set_workspace_root", { path: rootInput });
+      const entries = await invoke<WorkspaceEntry[]>("list_workspace_dir", { relDir });
+      setCurrentDir(relDir);
+      setDirEntries(entries);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  }
+
+  async function openWorkspaceFile(relPath: string) {
+    try {
+      const preview = await invoke<WorkspaceFilePreview>("read_workspace_file", { relPath });
+      setOpenFile(preview);
+      setIpcError(null);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  }
+
+  async function applyRoot(overridePath?: string) {
+    try {
+      const target = (overridePath ?? rootInput).trim();
+      if (!target) return;
+      const payload = await invoke<BridgeModePayload>("set_workspace_root", { path: target });
       setModeState(payload);
       setRootInput(payload.root);
+      setOpenFile(null);
+      await loadDir(".");
       setIpcError(null);
+    } catch (err) {
+      setIpcError(String(err));
+    }
+  }
+
+  async function browseFolder() {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Select Workspace Root",
+        defaultPath: rootInput || undefined,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        await applyRoot(selected);
+      }
     } catch (err) {
       setIpcError(String(err));
     }
@@ -279,14 +339,21 @@ export function App() {
               onChange={(e) => setRootInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && applyRoot()}
               placeholder="Workspace root..."
-              className="w-64 bg-transparent py-1 text-[13px] text-slate-800 outline-none placeholder:text-slate-400"
+              className="w-60 bg-transparent py-1 text-[13px] text-slate-800 outline-none placeholder:text-slate-400"
             />
             <button
               type="button"
-              onClick={applyRoot}
-              className="pl-3 py-1 text-[12px] font-medium text-slate-600 transition-colors hover:text-slate-900"
+              onClick={browseFolder}
+              className="pl-3 py-1 text-[12px] font-medium text-slate-700 transition-colors hover:text-slate-900"
             >
-              Set root
+              Browse
+            </button>
+            <button
+              type="button"
+              onClick={() => applyRoot()}
+              className="pl-3 py-1 text-[12px] font-medium text-slate-500 transition-colors hover:text-slate-900"
+            >
+              Set
             </button>
           </div>
         </div>
@@ -452,6 +519,20 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setActiveTab("files");
+                  loadDir(currentDir);
+                }}
+                className={`border-b-2 py-3 text-[13px] transition-colors ${
+                  activeTab === "files"
+                    ? "border-slate-900 font-medium text-slate-900"
+                    : "border-transparent text-slate-500 hover:text-slate-900"
+                }`}
+              >
+                Files
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab("cmds")}
                 className={`border-b-2 py-3 text-[13px] transition-colors ${
                   activeTab === "cmds"
@@ -547,6 +628,86 @@ export function App() {
                     </article>
                   ))
                 )}
+              </div>
+            )}
+
+            {activeTab === "files" && (
+              <div className="grid h-full min-h-[420px] grid-cols-1 border border-slate-200 bg-white md:grid-cols-[240px_1fr]">
+                {/* Directory Tree */}
+                <div className="flex min-h-0 flex-col border-b border-slate-200 md:border-r md:border-b-0">
+                  <div className="flex items-center justify-between border-b border-slate-200 bg-[#f8f9fb] px-3 py-2 text-[12px] text-slate-600">
+                    <span className="truncate font-mono">{currentDir === "." ? "/" : `/${currentDir}`}</span>
+                    {currentDir !== "." && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const parts = currentDir.split("/");
+                          parts.pop();
+                          loadDir(parts.length > 0 ? parts.join("/") : ".");
+                        }}
+                        className="shrink-0 font-medium text-slate-700 hover:text-slate-900"
+                      >
+                        .. Up
+                      </button>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto">
+                    {dirEntries.map((entry) => (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        onClick={() =>
+                          entry.is_dir ? loadDir(entry.path) : openWorkspaceFile(entry.path)
+                        }
+                        className={`flex w-full items-center justify-between px-3 py-2 text-left text-[12px] transition-colors hover:bg-slate-50 ${
+                          openFile?.path === entry.path
+                            ? "bg-slate-100 font-medium text-slate-900"
+                            : "text-slate-700"
+                        }`}
+                      >
+                        <span className="truncate font-mono">
+                          {entry.is_dir ? `${entry.name}/` : entry.name}
+                        </span>
+                        {!entry.is_dir && (
+                          <span className="ml-2 shrink-0 text-[11px] text-slate-400 tabular-nums">
+                            {entry.size < 1024
+                              ? `${entry.size}B`
+                              : `${Math.round(entry.size / 1024)}K`}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* File Preview */}
+                <div className="flex min-h-0 flex-col">
+                  {!openFile ? (
+                    <div className="flex flex-1 items-center justify-center p-6 text-[13px] text-slate-400">
+                      Select a file on the left to inspect it.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-[#f8f9fb] px-4 py-2 text-[12px]">
+                        <span className="font-mono font-medium text-slate-900">{openFile.path}</span>
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          {openFile.total_lines} lines · sha256 {openFile.sha256.slice(0, 10)}
+                          {openFile.truncated ? " · truncated 512KB" : ""}
+                        </span>
+                      </div>
+                      <div className="min-h-0 flex-1 overflow-auto py-1 font-mono text-[12px] leading-[1.5]">
+                        {openFile.content.split(/\r?\n/).map((line, i) => (
+                          <div key={i} className="flex whitespace-pre hover:bg-slate-50">
+                            <span className="w-12 shrink-0 select-none border-r border-slate-100 px-2 text-right text-slate-400 tabular-nums">
+                              {i + 1}
+                            </span>
+                            <span className="pl-3 pr-4 text-slate-800">{line}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             )}
 
