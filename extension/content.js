@@ -1,4 +1,5 @@
 (() => {
+  console.info("[browser-mcp] content script active on", location.origin);
   // tracks code blocks already executed, scheduled, or present in chat history
   const EXECUTED_TEXT = new WeakMap();
   const SCHEDULED_TEXT = new WeakMap();
@@ -708,9 +709,11 @@
     const withinHydrationWindow = Date.now() - routeLoadedAt < 4500;
     const generating = isAiGeneratingNow();
 
-    const blocks = document.querySelectorAll("pre code, .cm-content");
+    const blocks = document.querySelectorAll("pre code, .cm-content, code");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
+      // avoid double-visiting a <code> inside <pre> or .cm-content
+      if (codeEl.tagName === "CODE" && codeEl.parentElement?.closest(".cm-content")) continue;
       const raw = readBlockText(codeEl);
       if (!raw.includes("local_tool_call::")) continue;
       if (EXECUTED_TEXT.get(codeEl) === raw) continue;
