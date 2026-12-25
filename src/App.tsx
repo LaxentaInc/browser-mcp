@@ -326,7 +326,6 @@ export function App() {
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-3.5">
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2.5">
-            <span className="h-2 w-2 rounded-full bg-slate-900" />
             <span className="text-[15px] font-semibold tracking-tight text-slate-900">
               browser-mcp
             </span>
