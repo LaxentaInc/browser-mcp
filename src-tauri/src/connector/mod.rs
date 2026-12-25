@@ -27,10 +27,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-const ALLOWED_ORIGINS: [&str; 3] = [
+const ALLOWED_ORIGINS: [&str; 4] = [
     "https://gemini.google.com",
     "https://claude.ai",
     "https://chat.mistral.ai",
+    "https://chatgpt.com",
 ];
 
 /// shared bridge state accessed by both axum http handlers and tauri ipc commands in lib.rs

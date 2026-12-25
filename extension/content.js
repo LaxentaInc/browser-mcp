@@ -253,6 +253,8 @@
 
   function findComposer() {
     const selectors = [
+      "#prompt-textarea",
+      'div.ProseMirror[contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
       'div[contenteditable="true"][role="textbox"]',
       "div.ql-editor[contenteditable='true']",
@@ -513,13 +515,14 @@
 
   function setStatus(codeEl, text, tone = "idle") {
     const container = codeEl.closest("pre") || codeEl.parentElement;
-    if (!container) return;
+    if (!container || !container.parentElement) return;
 
-    let bar = container.querySelector(":scope > .bmcp-status-line");
-    if (!bar) {
+    // place status bar right before <pre> so react-managed <pre> reconcilers (e.g. chatgpt) do not wipe it
+    let bar = container.previousElementSibling;
+    if (!bar || !bar.classList.contains("bmcp-status-line")) {
       bar = document.createElement("div");
       bar.className = "bmcp-status-line";
-      container.prepend(bar);
+      container.parentElement.insertBefore(bar, container);
     }
     const nextText = `[bmcp] ${text}`;
     if (bar.dataset.tone !== tone) bar.dataset.tone = tone;
@@ -697,7 +700,7 @@
     const withinHydrationWindow = Date.now() - routeLoadedAt < 4500;
     const generating = isAiGeneratingNow();
 
-    const blocks = document.querySelectorAll("pre code");
+    const blocks = document.querySelectorAll("pre code, pre .cm-content");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
       const raw = codeEl.textContent || "";
