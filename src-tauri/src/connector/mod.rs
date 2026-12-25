@@ -26,7 +26,6 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use types::SetModeRequest;
 
 const ALLOWED_ORIGINS: [&str; 3] = [
     "https://gemini.google.com",
@@ -152,29 +151,6 @@ async fn get_mode(State(state): State<BridgeState>) -> Json<BridgeModePayload> {
     Json(current_mode_payload(&state).await)
 }
 
-#[tracing::instrument(level = "info", skip(state, req))]
-async fn set_mode_http(
-    State(state): State<BridgeState>,
-    Json(req): Json<SetModeRequest>,
-) -> Json<BridgeModePayload> {
-    if let Some(m) = req.mode {
-        let is_fast = m == "fast";
-        state.auto_approve_edits.store(is_fast, Ordering::Relaxed);
-    }
-    if let Some(auto_send) = req.auto_send {
-        state
-            .auto_send_in_fast_mode
-            .store(auto_send, Ordering::Relaxed);
-    }
-    if let Some(auto_cmds) = req.auto_accept_cmds {
-        state.auto_accept_cmds.store(auto_cmds, Ordering::Relaxed);
-    }
-
-    let payload = current_mode_payload(&state).await;
-    emit_loud(&state.app, "bridge-mode-updated", payload.clone());
-    Json(payload)
-}
-
 /// spawns the localhost axum bridge server on 127.0.0.1:49300 inside tauri's async runtime
 pub fn spawn_connector(state: BridgeState) {
     tauri::async_runtime::spawn(async move {
@@ -190,7 +166,7 @@ pub fn spawn_connector(state: BridgeState) {
 
         let router = Router::new()
             .route("/health", get(health))
-            .route("/mode", get(get_mode).post(set_mode_http))
+            .route("/mode", get(get_mode))
             .route("/read", post(files::read_file))
             .route("/edit", post(files::edit_file))
             .route("/cmd", post(exec::exec_cmd))

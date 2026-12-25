@@ -153,9 +153,3 @@ pub struct BridgeModePayload {
     pub root: String,
 }
 
-#[derive(Deserialize)]
-pub struct SetModeRequest {
-    pub mode: Option<String>,
-    pub auto_send: Option<bool>,
-    pub auto_accept_cmds: Option<bool>,
-}
