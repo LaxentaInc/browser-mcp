@@ -6,7 +6,7 @@ use connector::{
     current_mode_payload, kill_cmd_by_id, persist_current_settings, spawn_connector,
     ApprovalDecision, BridgeModePayload, BridgeState, CmdStatusSnapshot, PendingApprovalEvent,
 };
-use storage::{load_settings, StorageManager, WorkspaceHistoryPayload};
+use storage::{load_settings, StorageManager, WorkspaceHistoryPayload, WorkspaceUiState};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -205,6 +205,23 @@ async fn get_workspace_history(
 }
 
 #[tauri::command]
+#[tracing::instrument(level = "debug", skip(controls))]
+async fn save_workspace_ui_state(
+    controls: State<'_, BridgeControls>,
+    expanded_dirs: Vec<String>,
+    open_file: Option<String>,
+) -> Result<(), String> {
+    let root = controls.0.root.lock().await.clone();
+    controls.0.storage.save_ui_state(
+        &root,
+        &WorkspaceUiState {
+            expanded_dirs,
+            open_file,
+        },
+    )
+}
+
+#[tauri::command]
 #[tracing::instrument(level = "info", skip(controls))]
 async fn kill_running_cmd(controls: State<'_, BridgeControls>, id: String) -> Result<(), String> {
     kill_cmd_by_id(&controls.0, &id).await
@@ -369,7 +386,8 @@ pub fn run() {
             get_running_cmds,
             list_workspace_dir,
             read_workspace_file,
-            get_workspace_history
+            get_workspace_history,
+            save_workspace_ui_state
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

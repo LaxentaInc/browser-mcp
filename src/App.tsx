@@ -89,11 +89,17 @@ type WorkspaceFilePreview = {
   truncated: boolean;
 };
 
+type WorkspaceUiState = {
+  expanded_dirs: string[];
+  open_file: string | null;
+};
+
 type WorkspaceHistoryPayload = {
   root: string;
   diffs: EditDiffEvent[];
   cmds: CmdOutputEvent[];
   activity: BridgeActivityEvent[];
+  ui_state: WorkspaceUiState;
 };
 
 function hasTauriInternals(): boolean {
@@ -128,8 +134,8 @@ export function App() {
   });
   const [rootInput, setRootInput] = useState("");
   const [activeTab, setActiveTab] = useState<"diffs" | "files" | "cmds" | "rules">("diffs");
-  const [currentDir, setCurrentDir] = useState(".");
-  const [dirEntries, setDirEntries] = useState<WorkspaceEntry[]>([]);
+  const [treeCache, setTreeCache] = useState<Record<string, WorkspaceEntry[]>>({});
+  const [expandedDirs, setExpandedDirs] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<WorkspaceFilePreview | null>(null);
   const [ipcError, setIpcError] = useState<string | null>(null);
 
@@ -147,7 +153,6 @@ export function App() {
         if (cancelled) return;
         setModeState(payload);
         setRootInput(payload.root);
-        loadDir(".");
         loadWorkspaceHistory();
       })
       .catch((err) => setIpcError(String(err)));
@@ -265,21 +270,60 @@ export function App() {
     }
   }
 
-  async function loadDir(relDir: string) {
+  async function fetchDir(relDir: string): Promise<WorkspaceEntry[]> {
     try {
       const entries = await invoke<WorkspaceEntry[]>("list_workspace_dir", { relDir });
-      setCurrentDir(relDir);
-      setDirEntries(entries);
+      setTreeCache((prev) => ({ ...prev, [relDir]: entries }));
+      return entries;
+    } catch (err) {
+      setIpcError(String(err));
+      return [];
+    }
+  }
+
+  async function persistUiState(nextExpanded: string[], nextOpenFile: string | null) {
+    try {
+      await invoke("save_workspace_ui_state", {
+        expandedDirs: nextExpanded,
+        openFile: nextOpenFile,
+      });
     } catch (err) {
       setIpcError(String(err));
     }
   }
 
-  async function openWorkspaceFile(relPath: string) {
+  async function toggleDir(relDir: string) {
+    const isExpanded = expandedDirs.includes(relDir);
+    const nextExpanded = isExpanded
+      ? expandedDirs.filter((d) => d !== relDir)
+      : [...expandedDirs, relDir];
+    setExpandedDirs(nextExpanded);
+    if (!isExpanded && !treeCache[relDir]) {
+      await fetchDir(relDir);
+    }
+    await persistUiState(nextExpanded, openFile?.path ?? null);
+  }
+
+  async function refreshTree(dirsOverride?: string[]) {
+    const targets = [".", ...(dirsOverride ?? expandedDirs)];
+    const entriesList = await Promise.all(
+      targets.map(async (dir) => [dir, await invoke<WorkspaceEntry[]>("list_workspace_dir", { relDir: dir }).catch(() => [])] as const)
+    );
+    const nextCache: Record<string, WorkspaceEntry[]> = {};
+    for (const [dir, list] of entriesList) {
+      nextCache[dir] = list;
+    }
+    setTreeCache(nextCache);
+  }
+
+  async function openWorkspaceFile(relPath: string, persist = true) {
     try {
       const preview = await invoke<WorkspaceFilePreview>("read_workspace_file", { relPath });
       setOpenFile(preview);
       setIpcError(null);
+      if (persist) {
+        await persistUiState(expandedDirs, preview.path);
+      }
     } catch (err) {
       setIpcError(String(err));
     }
@@ -291,6 +335,16 @@ export function App() {
       setDiffs(history.diffs);
       setCmdOutputs(history.cmds);
       setActivity(history.activity);
+
+      const savedExpanded = history.ui_state?.expanded_dirs ?? [];
+      const savedFile = history.ui_state?.open_file ?? null;
+      setExpandedDirs(savedExpanded);
+      await refreshTree(savedExpanded);
+      if (savedFile) {
+        await openWorkspaceFile(savedFile, false);
+      } else {
+        setOpenFile(null);
+      }
     } catch (err) {
       setIpcError(String(err));
     }
@@ -303,8 +357,9 @@ export function App() {
       const payload = await invoke<BridgeModePayload>("set_workspace_root", { path: target });
       setModeState(payload);
       setRootInput(payload.root);
+      setTreeCache({});
+      setExpandedDirs([]);
       setOpenFile(null);
-      await loadDir(".");
       await loadWorkspaceHistory();
       setIpcError(null);
     } catch (err) {
@@ -540,7 +595,7 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setActiveTab("files");
-                  loadDir(currentDir);
+                  refreshTree();
                 }}
                 className={`border-b-2 py-3 text-[13px] transition-colors ${
                   activeTab === "files"
@@ -651,51 +706,63 @@ export function App() {
             )}
 
             {activeTab === "files" && (
-              <div className="grid h-full min-h-[420px] grid-cols-1 border border-slate-200 bg-white md:grid-cols-[240px_1fr]">
-                {/* Directory Tree */}
+              <div className="grid h-full min-h-[420px] grid-cols-1 border border-slate-200 bg-white md:grid-cols-[260px_1fr]">
+                {/* Expandable Directory Tree */}
                 <div className="flex min-h-0 flex-col border-b border-slate-200 md:border-r md:border-b-0">
                   <div className="flex items-center justify-between border-b border-slate-200 bg-[#f8f9fb] px-3 py-2 text-[12px] text-slate-600">
-                    <span className="truncate font-mono">{currentDir === "." ? "/" : `/${currentDir}`}</span>
-                    {currentDir !== "." && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const parts = currentDir.split("/");
-                          parts.pop();
-                          loadDir(parts.length > 0 ? parts.join("/") : ".");
-                        }}
-                        className="shrink-0 font-medium text-slate-700 hover:text-slate-900"
-                      >
-                        .. Up
-                      </button>
-                    )}
+                    <span className="truncate font-mono font-medium">Explorer</span>
+                    <button
+                      type="button"
+                      onClick={() => refreshTree()}
+                      className="shrink-0 text-[11px] font-medium text-slate-500 hover:text-slate-900"
+                    >
+                      Refresh
+                    </button>
                   </div>
-                  <div className="min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto">
-                    {dirEntries.map((entry) => (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        onClick={() =>
-                          entry.is_dir ? loadDir(entry.path) : openWorkspaceFile(entry.path)
-                        }
-                        className={`flex w-full items-center justify-between px-3 py-2 text-left text-[12px] transition-colors hover:bg-slate-50 ${
-                          openFile?.path === entry.path
-                            ? "bg-slate-100 font-medium text-slate-900"
-                            : "text-slate-700"
-                        }`}
-                      >
-                        <span className="truncate font-mono">
-                          {entry.is_dir ? `${entry.name}/` : entry.name}
-                        </span>
-                        {!entry.is_dir && (
-                          <span className="ml-2 shrink-0 text-[11px] text-slate-400 tabular-nums">
-                            {entry.size < 1024
-                              ? `${entry.size}B`
-                              : `${Math.round(entry.size / 1024)}K`}
-                          </span>
-                        )}
-                      </button>
-                    ))}
+                  <div className="min-h-0 flex-1 overflow-y-auto py-1">
+                    {(() => {
+                      const renderNodes = (dir: string, depth: number) => {
+                        const entries = treeCache[dir] ?? [];
+                        return entries.map((entry) => {
+                          const isExpanded = entry.is_dir && expandedDirs.includes(entry.path);
+                          const isSelected = !entry.is_dir && openFile?.path === entry.path;
+                          return (
+                            <div key={entry.path}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  entry.is_dir ? toggleDir(entry.path) : openWorkspaceFile(entry.path)
+                                }
+                                style={{ paddingLeft: `${10 + depth * 14}px` }}
+                                className={`flex w-full items-center justify-between pr-3 py-1 text-left text-[12px] transition-colors hover:bg-slate-50 ${
+                                  isSelected
+                                    ? "bg-slate-100 font-medium text-slate-900"
+                                    : "text-slate-700"
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
+                                  <span className="w-3 shrink-0 text-[10px] text-slate-400">
+                                    {entry.is_dir ? (isExpanded ? "v" : ">") : ""}
+                                  </span>
+                                  <span className="truncate">
+                                    {entry.is_dir ? `${entry.name}/` : entry.name}
+                                  </span>
+                                </span>
+                                {!entry.is_dir && (
+                                  <span className="ml-2 shrink-0 text-[11px] text-slate-400 tabular-nums">
+                                    {entry.size < 1024
+                                      ? `${entry.size}B`
+                                      : `${Math.round(entry.size / 1024)}K`}
+                                  </span>
+                                )}
+                              </button>
+                              {isExpanded && renderNodes(entry.path, depth + 1)}
+                            </div>
+                          );
+                        });
+                      };
+                      return renderNodes(".", 0);
+                    })()}
                   </div>
                 </div>
 
