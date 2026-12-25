@@ -10,8 +10,7 @@
     let autoSendTimer = null;
     let scanTimer = null;
     let lastRouteKey = `${location.origin}${location.pathname}`;
-    let routeLoadedAt = Date.now();
-    let lastPromptSentAt = 0;
+    let armedForNewReplies = false;
     function isInsideUserMessage(el) {
         return Boolean(el.closest([
             "user-query",
@@ -303,7 +302,7 @@
         const composer = findComposer();
         if (!composer)
             return;
-        lastPromptSentAt = Date.now();
+        armedForNewReplies = true;
         placeCaretAtEnd(composer);
         const evInit = {
             key: "Enter",
@@ -513,7 +512,7 @@
                 return;
             const btn = findSendButton();
             if (btn) {
-                lastPromptSentAt = Date.now();
+                armedForNewReplies = true;
                 btn.click();
             }
             const clearedAfterClick = await waitForCondition(() => !composerHasContentOrAttachments(), 1200);
@@ -644,16 +643,29 @@
         }, 150);
         DEBOUNCE_TIMERS.set(codeEl, timer);
     }
+    function getTurnContainer(el) {
+        return el.closest("model-response, .response-container, [data-message-author-role], article, .ds-markdown");
+    }
     function scan() {
         const currentRoute = `${location.origin}${location.pathname}`;
         if (currentRoute !== lastRouteKey) {
             lastRouteKey = currentRoute;
-            routeLoadedAt = Date.now();
+            armedForNewReplies = false;
         }
-        // only treat blocks as page-load history if no user prompt was sent recently
-        const withinHydrationWindow = Date.now() - routeLoadedAt < 2500 && Date.now() - lastPromptSentAt > 15000;
         const generating = isAiGeneratingNow();
-        const blocks = document.querySelectorAll("pre code, .cm-content, pre, code");
+        if (generating) {
+            armedForNewReplies = true;
+        }
+        const blocks = Array.from(document.querySelectorAll("pre code, .cm-content, pre, code"));
+        // find the last assistant turn container so scrolled/lazy-loaded older turns never re-execute
+        let lastTurn = null;
+        for (let i = blocks.length - 1; i >= 0; i--) {
+            const turn = getTurnContainer(blocks[i]);
+            if (turn && !isInsideUserMessage(blocks[i])) {
+                lastTurn = turn;
+                break;
+            }
+        }
         for (const codeEl of blocks) {
             if (codeEl.closest(".bmcp-status-line"))
                 continue;
@@ -674,7 +686,10 @@
                 setStatus(codeEl, "instruction / user block (ignored)", "idle");
                 continue;
             }
-            if (withinHydrationWindow && !generating) {
+            const turn = getTurnContainer(codeEl);
+            const isOlderTurn = Boolean(lastTurn && turn && turn !== lastTurn);
+            // never execute anything until a prompt was sent or ai started generating, and never execute older turns
+            if (!armedForNewReplies || isOlderTurn) {
                 EXECUTED_TEXT.set(codeEl, raw);
                 setStatus(codeEl, `historical ${call.kind} (skipped)`, "idle");
                 continue;
@@ -682,16 +697,16 @@
             scheduleExecution(codeEl, raw, call);
         }
     }
-    // track user send clicks/enter so new-chat replies right after sending never get skipped as history
+    // arm execution only when the user actually sends a message or attaches instructions
     document.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
-            lastPromptSentAt = Date.now();
+            armedForNewReplies = true;
         }
     }, true);
     document.addEventListener("click", (e) => {
         const t = e.target instanceof Element ? e.target : null;
         if (t?.closest('button[aria-label*="Send" i], button.send-button, button[data-testid="send-button"]')) {
-            lastPromptSentAt = Date.now();
+            armedForNewReplies = true;
         }
     }, true);
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
