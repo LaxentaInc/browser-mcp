@@ -513,11 +513,19 @@
     composer.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
+  function readBlockText(el) {
+    // codemirror renders each line as a div.cm-line, so innerText preserves newlines where textContent collapses them
+    if (el.classList.contains("cm-content")) {
+      return el.innerText || el.textContent || "";
+    }
+    return el.textContent || "";
+  }
+
   function setStatus(codeEl, text, tone = "idle") {
-    const container = codeEl.closest("pre") || codeEl.parentElement;
+    const container = codeEl.closest("pre, .cm-editor") || codeEl.parentElement;
     if (!container || !container.parentElement) return;
 
-    // place status bar right before <pre> so react-managed <pre> reconcilers (e.g. chatgpt) do not wipe it
+    // place status bar right before <pre> or .cm-editor so react-managed reconcilers do not wipe it
     let bar = container.previousElementSibling;
     if (!bar || !bar.classList.contains("bmcp-status-line")) {
       bar = document.createElement("div");
@@ -677,7 +685,7 @@
 
     const timer = setTimeout(() => {
       DEBOUNCE_TIMERS.delete(codeEl);
-      const latestRaw = codeEl.textContent || "";
+      const latestRaw = readBlockText(codeEl);
       if (EXECUTED_TEXT.get(codeEl) === latestRaw) return;
       const latestCall = parseToolCall(latestRaw);
       if (!latestCall) return;
@@ -700,10 +708,10 @@
     const withinHydrationWindow = Date.now() - routeLoadedAt < 4500;
     const generating = isAiGeneratingNow();
 
-    const blocks = document.querySelectorAll("pre code, pre .cm-content");
+    const blocks = document.querySelectorAll("pre code, .cm-content");
     for (const codeEl of blocks) {
       if (codeEl.closest(".bmcp-status-line")) continue;
-      const raw = codeEl.textContent || "";
+      const raw = readBlockText(codeEl);
       if (!raw.includes("local_tool_call::")) continue;
       if (EXECUTED_TEXT.get(codeEl) === raw) continue;
 
