@@ -26,7 +26,8 @@
         "https://gemini.google.com/*",
         "https://claude.ai/*",
         "https://chat.mistral.ai/*",
-        "https://chatgpt.com/*"
+        "https://chatgpt.com/*",
+        "https://chat.deepseek.com/*"
       ],
       "js": ["content.js"],
       "css": ["styles.css"],
