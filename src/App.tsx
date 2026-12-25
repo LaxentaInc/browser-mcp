@@ -343,16 +343,20 @@ export function App() {
       </header>
 
       {ipcError && (
-        <div className="border-b border-rose-500/40 bg-rose-950/30 px-4 py-2 text-[11px] text-rose-300">
+        <div className="relative z-10 border-b border-rose-500/40 bg-rose-950/35 px-4 py-2 text-[11px] text-rose-200 backdrop-blur-sm">
           {ipcError}
         </div>
       )}
+
       {/* Live Running Commands */}
       {runningCmds.length > 0 && (
-        <section className="border-b border-sky-500/30 bg-[#0b1016] px-4 py-2.5">
-          <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-widest text-sky-300 uppercase">
-            <span>running commands ({runningCmds.length})</span>
-            <span>live</span>
+        <section className="relative z-10 border-b border-violet-500/25 bg-[#120e1c]/85 px-4 py-2.5 backdrop-blur-md">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] tracking-[0.16em] text-violet-300 uppercase">
+            <span className="flex items-center gap-2">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-violet-400" />
+              running commands ({runningCmds.length})
+            </span>
+            <span className="text-violet-400/80">live</span>
           </div>
           <div className="flex flex-col gap-1.5">
             {runningCmds.map((cmd) => {
@@ -360,18 +364,20 @@ export function App() {
               return (
                 <div
                   key={cmd.id}
-                  className="flex items-center justify-between gap-3 border border-sky-500/25 bg-[#090c10] px-3 py-1.5"
+                  className="flex items-center justify-between gap-3 rounded-sm border border-violet-500/25 bg-[#0a0810]/90 px-3 py-1.5"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11px] text-sky-200">$ {cmd.command}</div>
-                    <div className="text-[10px] text-zinc-500 tabular-nums">
+                    <div className="truncate text-[11px] font-medium text-violet-100">
+                      $ {cmd.command}
+                    </div>
+                    <div className="text-[10px] text-stone-500 tabular-nums">
                       id: {cmd.id} | scope: {cmd.scope} | elapsed: {secs}s
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => killRunningCmd(cmd.id)}
-                    className="shrink-0 border border-rose-500/60 bg-rose-950/50 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-rose-300 uppercase hover:bg-rose-600 hover:text-zinc-950"
+                    className="shrink-0 rounded-sm border border-rose-400/50 bg-rose-500/15 px-2.5 py-1 text-[10px] font-semibold tracking-[0.14em] text-rose-200 uppercase transition-colors hover:bg-rose-500 hover:text-stone-950"
                   >
                     kill
                   </button>
@@ -384,19 +390,19 @@ export function App() {
 
       {/* Pending Command / Gated Approval Queue */}
       {queue.length > 0 && (
-        <section className="border-b border-amber-500/40 bg-[#14110a] px-4 py-3">
-          <div className="mb-2 flex items-center justify-between text-[10px] tracking-widest text-amber-300 uppercase">
+        <section className="relative z-10 border-b border-amber-400/35 bg-[#19130c]/90 px-4 py-3 backdrop-blur-md">
+          <div className="mb-2 flex items-center justify-between text-[10px] tracking-[0.16em] text-amber-300 uppercase">
             <span>permission required ({queue.length})</span>
-            <span>only gated action</span>
+            <span className="text-amber-400/80">gated action</span>
           </div>
           <div className="flex flex-col gap-2">
             {queue.map((req) => (
               <div
                 key={req.id}
-                className="flex flex-wrap items-center justify-between gap-3 border border-amber-500/30 bg-[#0c0c0e] px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-amber-400/30 bg-[#0d0a0c]/90 px-3 py-2"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="text-[10px] tracking-wider text-zinc-500 uppercase">
+                  <div className="text-[10px] tracking-[0.12em] text-stone-500 uppercase">
                     [{req.kind}] from {req.origin}
                   </div>
                   <div className="mt-0.5 truncate text-[12px] font-medium text-amber-200">
@@ -408,7 +414,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => decide(req, true, "once")}
-                    className="border border-emerald-500/60 bg-emerald-600/90 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-950 uppercase hover:bg-emerald-500"
+                    className="rounded-sm border border-emerald-400/60 bg-emerald-400/90 px-2.5 py-1 text-[10px] font-semibold tracking-[0.12em] text-stone-950 uppercase transition-colors hover:bg-emerald-300"
                   >
                     allow once
                   </button>
@@ -417,14 +423,14 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => decide(req, true, "session")}
-                        className="border border-sky-500/50 bg-sky-950/50 px-2.5 py-1 text-[10px] tracking-wider text-sky-300 uppercase hover:bg-sky-900/60"
+                        className="rounded-sm border border-violet-400/45 bg-violet-500/15 px-2.5 py-1 text-[10px] tracking-[0.12em] text-violet-200 uppercase transition-colors hover:bg-violet-500/25"
                       >
                         allow session
                       </button>
                       <button
                         type="button"
                         onClick={() => decide(req, true, "forever")}
-                        className="border border-amber-500/50 bg-amber-950/50 px-2.5 py-1 text-[10px] tracking-wider text-amber-300 uppercase hover:bg-amber-900/60"
+                        className="rounded-sm border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 text-[10px] tracking-[0.12em] text-amber-200 uppercase transition-colors hover:bg-amber-500/25"
                       >
                         allow forever
                       </button>
@@ -433,7 +439,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => decide(req, false, "deny")}
-                    className="border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[10px] tracking-wider text-zinc-300 uppercase hover:border-rose-500/60 hover:text-rose-300"
+                    className="rounded-sm border border-stone-700 bg-stone-900/90 px-2.5 py-1 text-[10px] tracking-[0.12em] text-stone-300 uppercase transition-colors hover:border-rose-400/60 hover:text-rose-200"
                   >
                     deny
                   </button>
@@ -445,18 +451,18 @@ export function App() {
       )}
 
       {/* Main Split Workspace */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_300px]">
+      <div className="relative z-10 grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_300px]">
         {/* Left: Diffs / Command Output / Allowed Rules */}
-        <main className="flex min-h-0 flex-col border-r border-zinc-800">
-          <div className="flex items-center justify-between border-b border-zinc-800 bg-[#0d0d10] px-4">
+        <main className="flex min-h-0 flex-col border-r border-violet-500/15 bg-[#0c0a0f]/75">
+          <div className="flex items-center justify-between border-b border-violet-500/15 bg-[#120f18]/80 px-4 backdrop-blur-md">
             <div className="flex">
               <button
                 type="button"
                 onClick={() => setActiveTab("diffs")}
-                className={`border-b-2 px-3 py-2 text-[11px] tracking-wider uppercase ${
+                className={`border-b-2 px-3.5 py-2.5 text-[10px] tracking-[0.15em] uppercase transition-colors ${
                   activeTab === "diffs"
-                    ? "border-emerald-400 text-zinc-100"
-                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                    ? "border-emerald-400 text-stone-50"
+                    : "border-transparent text-stone-500 hover:text-stone-300"
                 }`}
               >
                 diffs ({diffs.length})
@@ -464,10 +470,10 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab("cmds")}
-                className={`border-b-2 px-3 py-2 text-[11px] tracking-wider uppercase ${
+                className={`border-b-2 px-3.5 py-2.5 text-[10px] tracking-[0.15em] uppercase transition-colors ${
                   activeTab === "cmds"
-                    ? "border-amber-400 text-zinc-100"
-                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                    ? "border-amber-400 text-stone-50"
+                    : "border-transparent text-stone-500 hover:text-stone-300"
                 }`}
               >
                 cmd output ({cmdOutputs.length})
@@ -475,10 +481,10 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab("rules")}
-                className={`border-b-2 px-3 py-2 text-[11px] tracking-wider uppercase ${
+                className={`border-b-2 px-3.5 py-2.5 text-[10px] tracking-[0.15em] uppercase transition-colors ${
                   activeTab === "rules"
-                    ? "border-sky-400 text-zinc-100"
-                    : "border-transparent text-zinc-500 hover:text-zinc-300"
+                    ? "border-violet-400 text-stone-50"
+                    : "border-transparent text-stone-500 hover:text-stone-300"
                 }`}
               >
                 allowed cmds ({sessionCmds.length + foreverCmds.length})
@@ -489,13 +495,12 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setDiffs([])}
-                className="text-[10px] tracking-wider text-zinc-500 uppercase hover:text-zinc-300"
+                className="text-[10px] tracking-[0.14em] text-stone-500 uppercase transition-colors hover:text-stone-200"
               >
                 clear
               </button>
             )}
           </div>
-
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             {activeTab === "diffs" && (
               <div className="flex flex-col gap-4">
